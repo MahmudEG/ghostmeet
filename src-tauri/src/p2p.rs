@@ -239,7 +239,7 @@ fn build_ephemeral_swarm(
             let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)?;
             let dcutr = dcutr::Behaviour::new(local_peer_id);
 
-            Ok::<_, std::io::Error>(GhostMeetBehaviour {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(GhostMeetBehaviour {
                 kademlia,
                 identify,
                 mdns,
@@ -525,8 +525,6 @@ pub fn start_guest_session(
         );
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut offer_found = false;
-
         loop {
             tokio::select! {
                 _ = &mut cancel_rx => {
@@ -534,7 +532,7 @@ pub fn start_guest_session(
                     return;
                 }
 
-                _ = poll_interval.tick(), if !offer_found => {
+                _ = poll_interval.tick() => {
                     if start_time.elapsed().as_secs() >= INVITE_TTL_SECS {
                         clear_if_matching(&active_ref, session_id);
                         let _ = app.emit(
@@ -549,7 +547,7 @@ pub fn start_guest_session(
                 }
 
                 event = swarm.select_next_some() => {
-                    if handle_common_swarm_event(&mut swarm, &event) && !offer_found {
+                    if handle_common_swarm_event(&mut swarm, &event) {
                         let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
                         pending_offer_queries.insert(qid);
                     }
@@ -559,16 +557,15 @@ pub fn start_guest_session(
                     )) = event
                     {
                         match result {
-                            kad::QueryResult::Bootstrap(Ok(ok)) if ok.num_remaining == 0 && !offer_found => {
+                            kad::QueryResult::Bootstrap(Ok(ok)) if ok.num_remaining == 0 => {
                                 let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
                                 pending_offer_queries.insert(qid);
                             }
                             kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(
                                 kad::PeerRecord { record, .. },
-                            ))) if !offer_found => {
+                            ))) => {
                                 if pending_offer_queries.remove(&id) {
                                     if let Ok(offer_sdp) = decrypt_sdp(&code_secret, &record.value) {
-                                        offer_found = true;
                                         let _ = app.emit(
                                             "p2p-status",
                                             "Host located! Generating DTLS-SRTP WebRTC answer...",

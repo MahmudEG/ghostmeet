@@ -228,21 +228,24 @@ async fn handle_http_connection(
         }
     }
 
-    let headers_text = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = headers_text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut req_parts = request_line.split_whitespace();
-    let method = req_parts.next().unwrap_or_default();
-    let full_target = req_parts.next().unwrap_or("/");
+    let (method, full_target, content_length) = {
+        let headers_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = headers_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        let mut req_parts = request_line.split_whitespace();
+        let method = req_parts.next().unwrap_or_default().to_string();
+        let full_target = req_parts.next().unwrap_or("/").to_string();
 
-    let mut content_length: usize = 0;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse::<usize>().unwrap_or(0);
+        let mut content_length: usize = 0;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = val.trim().parse::<usize>().unwrap_or(0);
+                }
             }
         }
-    }
+        (method, full_target, content_length)
+    };
 
     while buf.len() < header_end + content_length {
         let n = stream.read(&mut tmp).await?;
@@ -253,9 +256,9 @@ async fn handle_http_connection(
     }
 
     let body_slice = &buf[header_end..buf.len().min(header_end + content_length)];
-    let (path, query) = match full_target.split_once('?') {
+    let (path, query) = match full_target.as_str().split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (full_target, None),
+        None => (full_target.as_str(), None),
     };
 
     if method.eq_ignore_ascii_case("OPTIONS") {
