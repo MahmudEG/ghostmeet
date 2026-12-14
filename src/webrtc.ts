@@ -1,8 +1,20 @@
 export const ICE_SERVERS: RTCConfiguration = {
+  iceCandidatePoolSize: 4,
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
-    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:openrelay.metered.ca:80" },
+    {
+      urls: [
+        "turn:openrelay.metered.ca:80",
+        "turn:openrelay.metered.ca:443",
+        "turn:openrelay.metered.ca:443?transport=tcp",
+        "turns:openrelay.metered.ca:443?transport=tcp",
+      ],
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
   ],
 };
 
@@ -81,8 +93,8 @@ export interface LoopbackSession {
 }
 
 /**
- * Rewrites ICE candidate priorities in SDP so IPv6 candidates (which contain ':' in the IP
- * address token) are preferred ahead of IPv4 candidates during connectivity checks.
+ * Gently boosts globally routable IPv6 candidates (2xxx:/3xxx:) without disturbing IPv4
+ * or elevating non-routable link-local (fe80::) / ULA addresses.
  */
 export function prioritizeIpv6Sdp(sdp: string): string {
   const usesCrlf = sdp.includes("\r\n");
@@ -104,12 +116,9 @@ export function prioritizeIpv6Sdp(sdp: string): string {
       return line;
     }
 
-    if (address.includes(":")) {
-      const boosted = Math.min(2147483647, Math.max(priority, 2000000000) + 100000000);
+    if (/^[23][0-9a-f]{0,3}:/i.test(address)) {
+      const boosted = Math.min(2147483647, priority + 50000);
       parts[3] = String(boosted);
-    } else {
-      const lowered = Math.max(1, Math.min(priority, 1900000000));
-      parts[3] = String(lowered);
     }
 
     return parts.join(" ");
@@ -120,7 +129,8 @@ export function prioritizeIpv6Sdp(sdp: string): string {
 
 export function waitForIceGathering(
   pc: RTCPeerConnection,
-  timeoutMs = 1800
+  timeoutMs = 3000,
+  lanOnly = false
 ): Promise<RTCSessionDescriptionInit> {
   return new Promise((resolve, reject) => {
     const finalize = () => {
@@ -141,21 +151,33 @@ export function waitForIceGathering(
     }
 
     let settled = false;
-    let srflxTimer: number | null = null;
+    let settleTimer: number | null = null;
+    let hasHost = false;
+    let hasSrflx = false;
+    let hasRelay = false;
+
     const done = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      if (srflxTimer !== null) {
-        window.clearTimeout(srflxTimer);
-        srflxTimer = null;
+      window.clearTimeout(hardTimer);
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
       }
       pc.removeEventListener("icegatheringstatechange", onStateChange);
       pc.removeEventListener("icecandidate", onCandidate);
       finalize();
     };
 
-    const timer = window.setTimeout(done, timeoutMs);
+    const scheduleSettle = (delayMs: number) => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(done, delayMs);
+    };
+
+    const effectiveCap = lanOnly ? Math.min(timeoutMs, 900) : timeoutMs;
+    const hardTimer = window.setTimeout(done, effectiveCap);
 
     const onStateChange = () => {
       if (pc.iceGatheringState === "complete" && pc.localDescription) {
@@ -168,13 +190,38 @@ export function waitForIceGathering(
         done();
         return;
       }
-      if (
-        event.candidate &&
-        srflxTimer === null &&
-        (event.candidate.type === "srflx" ||
-          event.candidate.candidate.includes(" typ srflx "))
-      ) {
-        srflxTimer = window.setTimeout(done, 350);
+      const cand = event.candidate;
+      if (!cand) return;
+
+      const raw = cand.candidate || "";
+      const cType =
+        cand.type ||
+        (raw.includes(" typ relay ")
+          ? "relay"
+          : raw.includes(" typ srflx ")
+            ? "srflx"
+            : raw.includes(" typ host ")
+              ? "host"
+              : "");
+
+      if (lanOnly) {
+        if (cType === "host" && !hasHost) {
+          hasHost = true;
+          scheduleSettle(250);
+        }
+        return;
+      }
+
+      if (cType === "srflx") {
+        hasSrflx = true;
+      } else if (cType === "relay") {
+        hasRelay = true;
+      }
+
+      if (hasSrflx && hasRelay) {
+        scheduleSettle(250);
+      } else if (hasSrflx && settleTimer === null) {
+        scheduleSettle(1100);
       }
     };
 

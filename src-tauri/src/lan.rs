@@ -1,4 +1,9 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use flate2::{
+    read::DeflateDecoder,
+    write::DeflateEncoder,
+    Compression,
+};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use rand::{rngs::OsRng, Rng};
@@ -6,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::{HashMap, HashSet},
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -15,7 +21,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
     sync::{mpsc, oneshot},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
 const LAN_UDP_PORT: u16 = 5202;
 const LAN_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
@@ -45,6 +51,35 @@ pub struct WsSignalEvent {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LanInviteEvent {
+    pub invite_id: String,
+    pub from_peer_id: String,
+    pub from_name: String,
+    pub room_name: String,
+    pub is_group: bool,
+    pub offer_sdp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LanInviteAcceptedEvent {
+    pub invite_id: String,
+    pub from_name: String,
+    pub answer_sdp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LanInviteDeclinedEvent {
+    pub invite_id: String,
+    pub from_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LanInviteIceEvent {
+    pub invite_id: String,
+    pub candidate_json: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum LanPacket {
@@ -62,18 +97,77 @@ enum LanPacket {
     CodeOffer { hash: String, data: String },
     #[serde(rename = "code-answer")]
     CodeAnswer { hash: String, data: String },
+    #[serde(rename = "code-ice")]
+    CodeIce {
+        hash: String,
+        from_host: bool,
+        data: String,
+    },
+    #[serde(rename = "invite-request")]
+    InviteRequest {
+        invite_id: String,
+        from_peer_id: String,
+        from_name: String,
+        room_name: String,
+        is_group: bool,
+        offer_sdp_b64: String,
+        reply_ws_port: u16,
+    },
+    #[serde(rename = "invite-ack")]
+    InviteAck { invite_id: String },
+    #[serde(rename = "invite-accept")]
+    InviteAccept {
+        invite_id: String,
+        from_peer_id: String,
+        from_name: String,
+        answer_sdp_b64: String,
+    },
+    #[serde(rename = "invite-accept-ack")]
+    InviteAcceptAck { invite_id: String },
+    #[serde(rename = "invite-decline")]
+    InviteDecline { invite_id: String, from_name: String },
+    #[serde(rename = "invite-cancel")]
+    InviteCancel { invite_id: String },
+    #[serde(rename = "invite-ice")]
+    InviteIce {
+        invite_id: String,
+        candidate_json: String,
+    },
 }
+
+struct OutgoingInvite {
+    peer_udp_addr: Option<SocketAddr>,
+    peer_ws_url: Option<String>,
+    acked: bool,
+    accepted: bool,
+    done: bool,
+    seen_ice: HashSet<String>,
+}
+
+struct IncomingInviteMeta {
+    from_udp_addr: Option<SocketAddr>,
+    from_ws_url: Option<String>,
+    accept_acked: bool,
+    seen_ice: HashSet<String>,
+}
+
+type CodeIceWaiterMap = HashMap<String, mpsc::UnboundedSender<(bool, Vec<u8>)>>;
 
 pub struct LanState {
     peer_id: String,
     display_name: Arc<Mutex<String>>,
-    local_info: Mutex<Option<LocalPeerInfo>>,
+    local_info: Arc<Mutex<Option<LocalPeerInfo>>>,
+    app_handle: Arc<Mutex<Option<AppHandle>>>,
     ws_sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
     discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    peer_addrs: Arc<Mutex<HashMap<String, SocketAddr>>>,
     udp_socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
     code_offers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     code_offer_waiters: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
     code_answer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
+    code_ice_waiters: Arc<Mutex<CodeIceWaiterMap>>,
+    outgoing_invites: Arc<Mutex<HashMap<String, OutgoingInvite>>>,
+    incoming_invites: Arc<Mutex<HashMap<String, IncomingInviteMeta>>>,
 }
 
 impl LanState {
@@ -83,13 +177,18 @@ impl LanState {
         Self {
             peer_id,
             display_name: Arc::new(Mutex::new(format!("Ghost-{}", suffix))),
-            local_info: Mutex::new(None),
+            local_info: Arc::new(Mutex::new(None)),
+            app_handle: Arc::new(Mutex::new(None)),
             ws_sessions: Arc::new(Mutex::new(HashMap::new())),
             discovered_peers: Arc::new(Mutex::new(HashMap::new())),
+            peer_addrs: Arc::new(Mutex::new(HashMap::new())),
             udp_socket: Arc::new(Mutex::new(None)),
             code_offers: Arc::new(Mutex::new(HashMap::new())),
             code_offer_waiters: Arc::new(Mutex::new(HashMap::new())),
             code_answer_waiters: Arc::new(Mutex::new(HashMap::new())),
+            code_ice_waiters: Arc::new(Mutex::new(HashMap::new())),
+            outgoing_invites: Arc::new(Mutex::new(HashMap::new())),
+            incoming_invites: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -109,6 +208,9 @@ impl LanState {
         self.code_offers.lock().unwrap().clear();
         self.code_offer_waiters.lock().unwrap().clear();
         self.code_answer_waiters.lock().unwrap().clear();
+        self.code_ice_waiters.lock().unwrap().clear();
+        self.outgoing_invites.lock().unwrap().clear();
+        self.incoming_invites.lock().unwrap().clear();
     }
 
     pub fn send_ws_signal(&self, session_id: &str, message: String) -> Result<(), String> {
@@ -168,6 +270,215 @@ impl LanState {
         }
     }
 
+    fn resolve_peer_targets(&self, peer_id: &str) -> (Option<SocketAddr>, Option<String>) {
+        let udp_direct = self.peer_addrs.lock().unwrap().get(peer_id).copied();
+        let peer_opt = self
+            .discovered_peers
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .map(|(p, _)| p.clone());
+
+        let ws_url = peer_opt.as_ref().map(|p| p.ws_url.clone());
+        let udp_addr = udp_direct.or_else(|| {
+            peer_opt
+                .and_then(|p| p.ip.parse::<IpAddr>().ok())
+                .map(|ip| SocketAddr::new(ip, LAN_UDP_PORT))
+        });
+
+        (udp_addr, ws_url)
+    }
+
+    pub fn send_invite(
+        &self,
+        peer_id: String,
+        room_name: String,
+        is_group: bool,
+        offer_sdp: String,
+    ) -> Result<String, String> {
+        let (udp_addr, ws_url) = self.resolve_peer_targets(&peer_id);
+        if udp_addr.is_none() && ws_url.is_none() {
+            return Err("LAN peer is no longer reachable. Click Rescan and try again.".into());
+        }
+
+        let invite_id = format!("inv-{}-{}", OsRng.gen_range(100000..999999), std::process::id());
+        let offer_sdp_b64 = compress_str(&offer_sdp)?;
+        let from_name = self.display_name.lock().unwrap().clone();
+        let reply_ws_port = self
+            .local_info
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|i| i.ws_port)
+            .unwrap_or(5201);
+
+        {
+            let mut map = self.outgoing_invites.lock().unwrap();
+            map.insert(
+                invite_id.clone(),
+                OutgoingInvite {
+                    peer_udp_addr: udp_addr,
+                    peer_ws_url: ws_url.clone(),
+                    acked: false,
+                    accepted: false,
+                    done: false,
+                    seen_ice: HashSet::new(),
+                },
+            );
+        }
+
+        let pkt_bytes = serde_json::to_vec(&LanPacket::InviteRequest {
+            invite_id: invite_id.clone(),
+            from_peer_id: self.peer_id.clone(),
+            from_name,
+            room_name,
+            is_group,
+            offer_sdp_b64,
+            reply_ws_port,
+        })
+        .map_err(|e| e.to_string())?;
+
+        let udp_sock = self.udp_socket.lock().unwrap().clone();
+        let outgoing_ref = self.outgoing_invites.clone();
+        let id_clone = invite_id.clone();
+
+        tauri::async_runtime::spawn(async move {
+            for attempt in 0..28 {
+                let should_stop = {
+                    let guard = outgoing_ref.lock().unwrap();
+                    match guard.get(&id_clone) {
+                        Some(entry) => entry.acked || entry.done,
+                        None => true,
+                    }
+                };
+                if should_stop {
+                    break;
+                }
+
+                // Send over both UDP + WebSocket on attempt 0; retry UDP every 700ms and WS every ~2.1s until ACK.
+                let ws_this = if attempt % 3 == 0 {
+                    ws_url.clone()
+                } else {
+                    None
+                };
+                deliver_lan_packet(udp_sock.clone(), udp_addr, ws_this, pkt_bytes.clone()).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        });
+
+        Ok(invite_id)
+    }
+
+    pub fn accept_invite(&self, invite_id: String, answer_sdp: String) -> Result<(), String> {
+        let (udp_addr, ws_url) = {
+            let guard = self.incoming_invites.lock().unwrap();
+            let meta = guard
+                .get(&invite_id)
+                .ok_or_else(|| "LAN invite is no longer active".to_string())?;
+            (meta.from_udp_addr, meta.from_ws_url.clone())
+        };
+
+        let answer_sdp_b64 = compress_str(&answer_sdp)?;
+        let from_name = self.display_name.lock().unwrap().clone();
+        let pkt_bytes = serde_json::to_vec(&LanPacket::InviteAccept {
+            invite_id: invite_id.clone(),
+            from_peer_id: self.peer_id.clone(),
+            from_name,
+            answer_sdp_b64,
+        })
+        .map_err(|e| e.to_string())?;
+
+        let udp_sock = self.udp_socket.lock().unwrap().clone();
+        let incoming_ref = self.incoming_invites.clone();
+        let id_clone = invite_id;
+
+        tauri::async_runtime::spawn(async move {
+            for attempt in 0..16 {
+                let should_stop = {
+                    let guard = incoming_ref.lock().unwrap();
+                    match guard.get(&id_clone) {
+                        Some(meta) => meta.accept_acked,
+                        None => true,
+                    }
+                };
+                if should_stop {
+                    break;
+                }
+
+                let ws_this = if attempt % 2 == 0 {
+                    ws_url.clone()
+                } else {
+                    None
+                };
+                deliver_lan_packet(udp_sock.clone(), udp_addr, ws_this, pkt_bytes.clone()).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+
+        Ok(())
+    }
+
+    pub fn decline_invite(&self, invite_id: String) -> Result<(), String> {
+        let removed = self.incoming_invites.lock().unwrap().remove(&invite_id);
+        let Some(meta) = removed else {
+            return Ok(());
+        };
+        let from_name = self.display_name.lock().unwrap().clone();
+        let pkt_bytes = serde_json::to_vec(&LanPacket::InviteDecline {
+            invite_id,
+            from_name,
+        })
+        .map_err(|e| e.to_string())?;
+        let udp_sock = self.udp_socket.lock().unwrap().clone();
+
+        tauri::async_runtime::spawn(async move {
+            deliver_lan_packet(udp_sock, meta.from_udp_addr, meta.from_ws_url, pkt_bytes).await;
+        });
+
+        Ok(())
+    }
+
+    pub fn cancel_invite(&self, invite_id: String) -> Result<(), String> {
+        let removed = self.outgoing_invites.lock().unwrap().remove(&invite_id);
+        let Some(entry) = removed else {
+            return Ok(());
+        };
+        let pkt_bytes = serde_json::to_vec(&LanPacket::InviteCancel { invite_id })
+            .map_err(|e| e.to_string())?;
+        let udp_sock = self.udp_socket.lock().unwrap().clone();
+
+        tauri::async_runtime::spawn(async move {
+            deliver_lan_packet(udp_sock, entry.peer_udp_addr, entry.peer_ws_url, pkt_bytes).await;
+        });
+
+        Ok(())
+    }
+
+    pub fn send_invite_ice(&self, invite_id: String, candidate_json: String) -> Result<(), String> {
+        let (udp_addr, ws_url) = {
+            if let Some(out) = self.outgoing_invites.lock().unwrap().get(&invite_id) {
+                (out.peer_udp_addr, out.peer_ws_url.clone())
+            } else if let Some(inc) = self.incoming_invites.lock().unwrap().get(&invite_id) {
+                (inc.from_udp_addr, inc.from_ws_url.clone())
+            } else {
+                return Ok(());
+            }
+        };
+
+        let pkt_bytes = serde_json::to_vec(&LanPacket::InviteIce {
+            invite_id,
+            candidate_json,
+        })
+        .map_err(|e| e.to_string())?;
+        let udp_sock = self.udp_socket.lock().unwrap().clone();
+
+        tauri::async_runtime::spawn(async move {
+            deliver_lan_packet(udp_sock, udp_addr, ws_url, pkt_bytes).await;
+        });
+
+        Ok(())
+    }
+
     pub fn register_code_offer(
         &self,
         hash: &str,
@@ -187,6 +498,49 @@ impl LanState {
     pub fn clear_code_offer(&self, hash: &str) {
         self.code_offers.lock().unwrap().remove(hash);
         self.code_answer_waiters.lock().unwrap().remove(hash);
+    }
+
+    pub fn register_code_ice_waiter(
+        &self,
+        hash: &str,
+        tx: mpsc::UnboundedSender<(bool, Vec<u8>)>,
+    ) {
+        self.code_ice_waiters
+            .lock()
+            .unwrap()
+            .insert(hash.to_string(), tx);
+    }
+
+    pub fn clear_code_ice_waiter(&self, hash: &str) {
+        self.code_ice_waiters.lock().unwrap().remove(hash);
+    }
+
+    pub async fn send_lan_code_ice(
+        &self,
+        peer_addr: Option<SocketAddr>,
+        hash: &str,
+        from_host: bool,
+        encrypted_ice: &[u8],
+    ) {
+        let Some(sock) = self.udp_socket.lock().unwrap().clone() else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&LanPacket::CodeIce {
+            hash: hash.to_string(),
+            from_host,
+            data: B64.encode(encrypted_ice),
+        }) else {
+            return;
+        };
+
+        if let Some(addr) = peer_addr {
+            let _ = sock.send_to(&bytes, addr).await;
+            let _ = sock.send_to(&bytes, SocketAddr::new(addr.ip(), LAN_UDP_PORT)).await;
+        } else {
+            for target in compute_broadcast_targets() {
+                let _ = sock.send_to(&bytes, target).await;
+            }
+        }
     }
 
     pub async fn query_lan_code(
@@ -228,18 +582,38 @@ impl LanState {
                 data: B64.encode(encrypted_answer),
             }) {
                 let _ = sock.send_to(&bytes, host_addr).await;
-                let _ = sock.send_to(&bytes, SocketAddr::new(host_addr.ip(), LAN_UDP_PORT)).await;
+                let _ = sock
+                    .send_to(&bytes, SocketAddr::new(host_addr.ip(), LAN_UDP_PORT))
+                    .await;
             }
         }
     }
 
     pub async fn start_discovery(&self, app: AppHandle) -> Result<LocalPeerInfo, String> {
+        *self.app_handle.lock().unwrap() = Some(app.clone());
+
         if let Some(existing) = self.local_info.lock().unwrap().clone() {
             self.rescan(&app);
             return Ok(existing);
         }
 
-        let ws_port = start_ws_signaling_server(app.clone(), self.ws_sessions.clone()).await?;
+        let ws_port = start_ws_signaling_server(
+            app.clone(),
+            self.peer_id.clone(),
+            self.display_name.clone(),
+            self.ws_sessions.clone(),
+            self.discovered_peers.clone(),
+            self.peer_addrs.clone(),
+            self.udp_socket.clone(),
+            self.code_offers.clone(),
+            self.code_offer_waiters.clone(),
+            self.code_answer_waiters.clone(),
+            self.code_ice_waiters.clone(),
+            self.outgoing_invites.clone(),
+            self.incoming_invites.clone(),
+        )
+        .await?;
+
         let local_ip = detect_local_ip();
         let local_ip_str = local_ip.to_string();
         let instance_name = self.display_name.lock().unwrap().clone();
@@ -253,7 +627,7 @@ impl LanState {
 
         *self.local_info.lock().unwrap() = Some(local_info.clone());
 
-        // Engine 1: Fast UDP broadcast + multicast beacon discovery (works reliably across Windows adapters)
+        // Engine 1: Fast UDP broadcast + multicast beacon & invite transport
         if let Ok(udp) = bind_lan_udp_socket() {
             let udp_arc = Arc::new(udp);
             *self.udp_socket.lock().unwrap() = Some(udp_arc.clone());
@@ -265,9 +639,13 @@ impl LanState {
                 self.display_name.clone(),
                 ws_port,
                 self.discovered_peers.clone(),
+                self.peer_addrs.clone(),
                 self.code_offers.clone(),
                 self.code_offer_waiters.clone(),
                 self.code_answer_waiters.clone(),
+                self.code_ice_waiters.clone(),
+                self.outgoing_invites.clone(),
+                self.incoming_invites.clone(),
             );
         }
 
@@ -283,6 +661,7 @@ impl LanState {
 
         // Reaper task: removes stale peers cleanly after 8s without mDNS TTL flicker
         let peers_for_reaper = self.discovered_peers.clone();
+        let addrs_for_reaper = self.peer_addrs.clone();
         let app_for_reaper = app.clone();
         tauri::async_runtime::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -300,6 +679,12 @@ impl LanState {
                     }
                     stale
                 };
+                if !removed_ids.is_empty() {
+                    let mut addrs = addrs_for_reaper.lock().unwrap();
+                    for id in &removed_ids {
+                        addrs.remove(id);
+                    }
+                }
                 for id in removed_ids {
                     let _ = app_for_reaper.emit("lan-peer-removed", id);
                 }
@@ -307,6 +692,356 @@ impl LanState {
         });
 
         Ok(local_info)
+    }
+}
+
+fn compress_str(input: &str) -> Result<String, String> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(input.as_bytes())
+        .map_err(|e| format!("Compress error: {}", e))?;
+    let bytes = encoder
+        .finish()
+        .map_err(|e| format!("Compress finish error: {}", e))?;
+    Ok(B64.encode(bytes))
+}
+
+fn decompress_str(encoded: &str) -> Result<String, String> {
+    let raw = B64
+        .decode(encoded)
+        .map_err(|e| format!("Base64 decode error: {}", e))?;
+    let mut decoder = DeflateDecoder::new(raw.as_slice());
+    let mut out = String::new();
+    decoder
+        .read_to_string(&mut out)
+        .map_err(|e| format!("Decompress error: {}", e))?;
+    Ok(out)
+}
+
+async fn deliver_lan_packet(
+    udp_opt: Option<Arc<UdpSocket>>,
+    udp_addr_opt: Option<SocketAddr>,
+    ws_url_opt: Option<String>,
+    bytes: Vec<u8>,
+) {
+    if let (Some(sock), Some(addr)) = (udp_opt, udp_addr_opt) {
+        let _ = sock.send_to(&bytes, addr).await;
+        let std_port_addr = SocketAddr::new(addr.ip(), LAN_UDP_PORT);
+        if std_port_addr != addr {
+            let _ = sock.send_to(&bytes, std_port_addr).await;
+        }
+    }
+
+    if let Some(ws_url) = ws_url_opt {
+        if let Ok(text) = String::from_utf8(bytes) {
+            tauri::async_runtime::spawn(async move {
+                if let Ok(Ok((mut ws, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), connect_async(&ws_url)).await
+                {
+                    let _ = ws.send(Message::Text(text)).await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    }
+}
+
+struct DispatchContext<'a> {
+    app: &'a AppHandle,
+    udp_sock: Option<Arc<UdpSocket>>,
+    my_peer_id: &'a str,
+    my_name: &'a str,
+    my_ws_port: u16,
+    discovered_peers: &'a Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    peer_addrs: &'a Arc<Mutex<HashMap<String, SocketAddr>>>,
+    code_offers: &'a Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    code_offer_waiters: &'a Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+    code_answer_waiters: &'a Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
+    code_ice_waiters: &'a Arc<Mutex<CodeIceWaiterMap>>,
+    outgoing_invites: &'a Arc<Mutex<HashMap<String, OutgoingInvite>>>,
+    incoming_invites: &'a Arc<Mutex<HashMap<String, IncomingInviteMeta>>>,
+}
+
+async fn handle_lan_packet(pkt: LanPacket, src_addr: SocketAddr, from_udp: bool, ctx: DispatchContext<'_>) {
+    match pkt {
+        LanPacket::Beacon {
+            peer_id,
+            name,
+            ws_port: peer_ws_port,
+        } => {
+            if peer_id == ctx.my_peer_id {
+                return;
+            }
+            if from_udp {
+                ctx.peer_addrs.lock().unwrap().insert(peer_id.clone(), src_addr);
+            }
+            let ip = src_addr.ip().to_string();
+            let peer = LanPeer {
+                id: peer_id,
+                name,
+                ws_url: format_ws_url(&ip, peer_ws_port),
+                ip,
+                ws_port: peer_ws_port,
+            };
+            upsert_peer(ctx.app, ctx.discovered_peers, peer);
+        }
+
+        LanPacket::Probe { peer_id } => {
+            if peer_id == ctx.my_peer_id {
+                return;
+            }
+            if let (true, Some(sock)) = (from_udp, ctx.udp_sock) {
+                if let Ok(bytes) = serde_json::to_vec(&LanPacket::Beacon {
+                    peer_id: ctx.my_peer_id.to_string(),
+                    name: ctx.my_name.to_string(),
+                    ws_port: ctx.my_ws_port,
+                }) {
+                    let _ = sock.send_to(&bytes, src_addr).await;
+                }
+            }
+        }
+
+        LanPacket::CodeQuery { hash } => {
+            let offer_opt = ctx.code_offers.lock().unwrap().get(&hash).cloned();
+            if let (Some(data), Some(sock)) = (offer_opt, ctx.udp_sock) {
+                if let Ok(bytes) = serde_json::to_vec(&LanPacket::CodeOffer {
+                    hash,
+                    data: B64.encode(&data),
+                }) {
+                    let _ = sock.send_to(&bytes, src_addr).await;
+                }
+            }
+        }
+
+        LanPacket::CodeOffer { hash, data } => {
+            if let Ok(decoded) = B64.decode(data) {
+                if let Some(tx) = ctx.code_offer_waiters.lock().unwrap().get(&hash).cloned() {
+                    let _ = tx.send((src_addr, decoded));
+                }
+            }
+        }
+
+        LanPacket::CodeAnswer { hash, data } => {
+            if let Ok(decoded) = B64.decode(data) {
+                if let Some(tx) = ctx.code_answer_waiters.lock().unwrap().remove(&hash) {
+                    let _ = tx.send(decoded);
+                }
+            }
+        }
+
+        LanPacket::CodeIce {
+            hash,
+            from_host,
+            data,
+        } => {
+            if let Ok(decoded) = B64.decode(data) {
+                if let Some(tx) = ctx.code_ice_waiters.lock().unwrap().get(&hash).cloned() {
+                    let _ = tx.send((from_host, decoded));
+                }
+            }
+        }
+
+        LanPacket::InviteRequest {
+            invite_id,
+            from_peer_id,
+            from_name,
+            room_name,
+            is_group,
+            offer_sdp_b64,
+            reply_ws_port,
+        } => {
+            if from_peer_id == ctx.my_peer_id {
+                return;
+            }
+            let ip_str = src_addr.ip().to_string();
+            let reply_ws_url = (reply_ws_port > 0).then(|| format_ws_url(&ip_str, reply_ws_port));
+            let reply_udp_addr = if from_udp {
+                ctx.peer_addrs
+                    .lock()
+                    .unwrap()
+                    .insert(from_peer_id.clone(), src_addr);
+                Some(src_addr)
+            } else {
+                Some(SocketAddr::new(src_addr.ip(), LAN_UDP_PORT))
+            };
+
+            if reply_ws_port > 0 {
+                upsert_peer(
+                    ctx.app,
+                    ctx.discovered_peers,
+                    LanPeer {
+                        id: from_peer_id.clone(),
+                        name: from_name.clone(),
+                        ip: ip_str,
+                        ws_port: reply_ws_port,
+                        ws_url: format_ws_url(&src_addr.ip().to_string(), reply_ws_port),
+                    },
+                );
+            }
+
+            let is_new = {
+                let mut map = ctx.incoming_invites.lock().unwrap();
+                if map.contains_key(&invite_id) {
+                    false
+                } else {
+                    map.insert(
+                        invite_id.clone(),
+                        IncomingInviteMeta {
+                            from_udp_addr: reply_udp_addr,
+                            from_ws_url: reply_ws_url.clone(),
+                            accept_acked: false,
+                            seen_ice: HashSet::new(),
+                        },
+                    );
+                    true
+                }
+            };
+
+            if let Ok(ack_bytes) = serde_json::to_vec(&LanPacket::InviteAck {
+                invite_id: invite_id.clone(),
+            }) {
+                deliver_lan_packet(ctx.udp_sock, reply_udp_addr, reply_ws_url, ack_bytes).await;
+            }
+
+            if is_new {
+                if let Ok(offer_sdp) = decompress_str(&offer_sdp_b64) {
+                    let _ = ctx.app.emit(
+                        "lan-invite-received",
+                        LanInviteEvent {
+                            invite_id,
+                            from_peer_id,
+                            from_name,
+                            room_name,
+                            is_group,
+                            offer_sdp,
+                        },
+                    );
+                } else {
+                    ctx.incoming_invites.lock().unwrap().remove(&invite_id);
+                }
+            }
+        }
+
+        LanPacket::InviteAck { invite_id } => {
+            if let Some(entry) = ctx.outgoing_invites.lock().unwrap().get_mut(&invite_id) {
+                entry.acked = true;
+                if from_udp {
+                    entry.peer_udp_addr = Some(src_addr);
+                }
+            }
+        }
+
+        LanPacket::InviteAccept {
+            invite_id,
+            from_peer_id: _,
+            from_name,
+            answer_sdp_b64,
+        } => {
+            let (should_emit, udp_addr, ws_url) = {
+                let mut map = ctx.outgoing_invites.lock().unwrap();
+                if let Some(entry) = map.get_mut(&invite_id) {
+                    let first = !entry.accepted;
+                    entry.accepted = true;
+                    entry.acked = true;
+                    entry.done = true;
+                    if from_udp {
+                        entry.peer_udp_addr = Some(src_addr);
+                    }
+                    (first, entry.peer_udp_addr, entry.peer_ws_url.clone())
+                } else {
+                    (false, None, None)
+                }
+            };
+
+            if let Ok(ack_bytes) = serde_json::to_vec(&LanPacket::InviteAcceptAck {
+                invite_id: invite_id.clone(),
+            }) {
+                let target_udp = udp_addr.or(from_udp.then_some(src_addr));
+                deliver_lan_packet(ctx.udp_sock, target_udp, ws_url, ack_bytes).await;
+            }
+
+            if should_emit {
+                if let Ok(answer_sdp) = decompress_str(&answer_sdp_b64) {
+                    let _ = ctx.app.emit(
+                        "lan-invite-accepted",
+                        LanInviteAcceptedEvent {
+                            invite_id,
+                            from_name,
+                            answer_sdp,
+                        },
+                    );
+                }
+            }
+        }
+
+        LanPacket::InviteAcceptAck { invite_id } => {
+            if let Some(meta) = ctx.incoming_invites.lock().unwrap().get_mut(&invite_id) {
+                meta.accept_acked = true;
+            }
+        }
+
+        LanPacket::InviteDecline {
+            invite_id,
+            from_name,
+        } => {
+            let should_emit = {
+                let mut map = ctx.outgoing_invites.lock().unwrap();
+                if let Some(entry) = map.get_mut(&invite_id) {
+                    let first = !entry.done;
+                    entry.done = true;
+                    entry.acked = true;
+                    first
+                } else {
+                    false
+                }
+            };
+
+            if should_emit {
+                let _ = ctx.app.emit(
+                    "lan-invite-declined",
+                    LanInviteDeclinedEvent {
+                        invite_id,
+                        from_name,
+                    },
+                );
+            }
+        }
+
+        LanPacket::InviteCancel { invite_id } => {
+            if ctx.incoming_invites.lock().unwrap().remove(&invite_id).is_some() {
+                let _ = ctx.app.emit("lan-invite-cancelled", invite_id);
+            }
+        }
+
+        LanPacket::InviteIce {
+            invite_id,
+            candidate_json,
+        } => {
+            let should_emit = {
+                let mut out_map = ctx.outgoing_invites.lock().unwrap();
+                if let Some(out) = out_map.get_mut(&invite_id) {
+                    out.seen_ice.insert(candidate_json.clone())
+                } else {
+                    drop(out_map);
+                    let mut in_map = ctx.incoming_invites.lock().unwrap();
+                    if let Some(inc) = in_map.get_mut(&invite_id) {
+                        inc.seen_ice.insert(candidate_json.clone())
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if should_emit {
+                let _ = ctx.app.emit(
+                    "lan-invite-ice",
+                    LanInviteIceEvent {
+                        invite_id,
+                        candidate_json,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -335,15 +1070,19 @@ fn spawn_udp_discovery_loop(
     display_name: Arc<Mutex<String>>,
     ws_port: u16,
     discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    peer_addrs: Arc<Mutex<HashMap<String, SocketAddr>>>,
     code_offers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     code_offer_waiters: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
     code_answer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
+    code_ice_waiters: Arc<Mutex<CodeIceWaiterMap>>,
+    outgoing_invites: Arc<Mutex<HashMap<String, OutgoingInvite>>>,
+    incoming_invites: Arc<Mutex<HashMap<String, IncomingInviteMeta>>>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; 16384];
         let mut beacon_interval = tokio::time::interval(Duration::from_millis(1500));
 
-        // Immediate initial probe + beacon on startup
+        // Immediate initial probe on startup
         let probe_bytes = serde_json::to_vec(&LanPacket::Probe {
             peer_id: my_peer_id.clone(),
         })
@@ -371,65 +1110,28 @@ fn spawn_udp_discovery_loop(
                     let Ok(pkt) = serde_json::from_slice::<LanPacket>(&buf[..len]) else {
                         continue;
                     };
-
-                    match pkt {
-                        LanPacket::Beacon { peer_id, name, ws_port: peer_ws_port } => {
-                            if peer_id == my_peer_id {
-                                continue;
-                            }
-                            let ip = src_addr.ip().to_string();
-                            let peer = LanPeer {
-                                id: peer_id.clone(),
-                                name,
-                                ws_url: format_ws_url(&ip, peer_ws_port),
-                                ip,
-                                ws_port: peer_ws_port,
-                            };
-                            upsert_peer(&app, &discovered_peers, peer);
-                        }
-
-                        LanPacket::Probe { peer_id } => {
-                            if peer_id == my_peer_id {
-                                continue;
-                            }
-                            let current_name = display_name.lock().unwrap().clone();
-                            if let Ok(bytes) = serde_json::to_vec(&LanPacket::Beacon {
-                                peer_id: my_peer_id.clone(),
-                                name: current_name,
-                                ws_port,
-                            }) {
-                                let _ = sock.send_to(&bytes, src_addr).await;
-                            }
-                        }
-
-                        LanPacket::CodeQuery { hash } => {
-                            let offer_opt = code_offers.lock().unwrap().get(&hash).cloned();
-                            if let Some(data) = offer_opt {
-                                if let Ok(bytes) = serde_json::to_vec(&LanPacket::CodeOffer {
-                                    hash,
-                                    data: B64.encode(&data),
-                                }) {
-                                    let _ = sock.send_to(&bytes, src_addr).await;
-                                }
-                            }
-                        }
-
-                        LanPacket::CodeOffer { hash, data } => {
-                            if let Ok(decoded) = B64.decode(data) {
-                                if let Some(tx) = code_offer_waiters.lock().unwrap().get(&hash).cloned() {
-                                    let _ = tx.send((src_addr, decoded));
-                                }
-                            }
-                        }
-
-                        LanPacket::CodeAnswer { hash, data } => {
-                            if let Ok(decoded) = B64.decode(data) {
-                                if let Some(tx) = code_answer_waiters.lock().unwrap().remove(&hash) {
-                                    let _ = tx.send(decoded);
-                                }
-                            }
-                        }
-                    }
+                    let current_name = display_name.lock().unwrap().clone();
+                    handle_lan_packet(
+                        pkt,
+                        src_addr,
+                        true,
+                        DispatchContext {
+                            app: &app,
+                            udp_sock: Some(sock.clone()),
+                            my_peer_id: &my_peer_id,
+                            my_name: &current_name,
+                            my_ws_port: ws_port,
+                            discovered_peers: &discovered_peers,
+                            peer_addrs: &peer_addrs,
+                            code_offers: &code_offers,
+                            code_offer_waiters: &code_offer_waiters,
+                            code_answer_waiters: &code_answer_waiters,
+                            code_ice_waiters: &code_ice_waiters,
+                            outgoing_invites: &outgoing_invites,
+                            incoming_invites: &incoming_invites,
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -576,9 +1278,21 @@ fn format_ws_url(ip_str: &str, port: u16) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_ws_signaling_server(
     app: AppHandle,
+    my_peer_id: String,
+    display_name: Arc<Mutex<String>>,
     sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    peer_addrs: Arc<Mutex<HashMap<String, SocketAddr>>>,
+    udp_socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+    code_offers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    code_offer_waiters: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+    code_answer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
+    code_ice_waiters: Arc<Mutex<CodeIceWaiterMap>>,
+    outgoing_invites: Arc<Mutex<HashMap<String, OutgoingInvite>>>,
+    incoming_invites: Arc<Mutex<HashMap<String, IncomingInviteMeta>>>,
 ) -> Result<u16, String> {
     let listener = match TcpListener::bind("0.0.0.0:5201").await {
         Ok(l) => l,
@@ -595,7 +1309,19 @@ async fn start_ws_signaling_server(
     tauri::async_runtime::spawn(async move {
         while let Ok((stream, peer_addr)) = listener.accept().await {
             let app_clone = app.clone();
+            let my_id_clone = my_peer_id.clone();
+            let name_clone = display_name.clone();
             let sessions_clone = sessions.clone();
+            let peers_clone = discovered_peers.clone();
+            let addrs_clone = peer_addrs.clone();
+            let udp_clone = udp_socket.clone();
+            let offers_clone = code_offers.clone();
+            let offer_waiters_clone = code_offer_waiters.clone();
+            let answer_waiters_clone = code_answer_waiters.clone();
+            let ice_waiters_clone = code_ice_waiters.clone();
+            let outgoing_clone = outgoing_invites.clone();
+            let incoming_clone = incoming_invites.clone();
+
             let session_id = format!(
                 "ws-{}-{}",
                 peer_addr.port(),
@@ -626,7 +1352,32 @@ async fn start_ws_signaling_server(
 
                 while let Some(Ok(msg)) = ws_read.next().await {
                     if let Message::Text(text) = msg {
-                        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Ok(pkt) = serde_json::from_str::<LanPacket>(&text) {
+                            let current_name = name_clone.lock().unwrap().clone();
+                            let sock_opt = udp_clone.lock().unwrap().clone();
+                            handle_lan_packet(
+                                pkt,
+                                peer_addr,
+                                false,
+                                DispatchContext {
+                                    app: &app_clone,
+                                    udp_sock: sock_opt,
+                                    my_peer_id: &my_id_clone,
+                                    my_name: &current_name,
+                                    my_ws_port: port,
+                                    discovered_peers: &peers_clone,
+                                    peer_addrs: &addrs_clone,
+                                    code_offers: &offers_clone,
+                                    code_offer_waiters: &offer_waiters_clone,
+                                    code_answer_waiters: &answer_waiters_clone,
+                                    code_ice_waiters: &ice_waiters_clone,
+                                    outgoing_invites: &outgoing_clone,
+                                    incoming_invites: &incoming_clone,
+                                },
+                            )
+                            .await;
+                        } else if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text)
+                        {
                             let _ = app_clone.emit(
                                 "ws-signal-received",
                                 WsSignalEvent {

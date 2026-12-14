@@ -17,7 +17,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     io::{Read, Write},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
@@ -25,7 +27,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
@@ -39,6 +41,8 @@ const NOSTR_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
+    "wss://relay.nostr.net",
+    "wss://nostr.v0l.io",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,13 +51,21 @@ pub struct SignalPayload {
     pub sdp: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct IceSignalPayload {
+    pub code: String,
+    pub candidates: String,
+}
+
 struct ActiveDiscovery {
     session_id: u64,
     #[allow(dead_code)]
     code: Zeroizing<String>,
+    #[allow(dead_code)]
     code_hash: String,
     cancel_tx: Option<oneshot::Sender<()>>,
     answer_tx: Option<mpsc::UnboundedSender<Zeroizing<String>>>,
+    ice_tx: Option<mpsc::UnboundedSender<Zeroizing<String>>>,
     locked: bool,
 }
 
@@ -117,6 +129,20 @@ impl GhostMeetP2p {
             .ok_or_else(|| "Current session is not expecting a guest answer".to_string())?;
         tx.send(Zeroizing::new(answer_sdp))
             .map_err(|e| format!("Failed to forward guest answer to P2P task: {}", e))
+    }
+
+    pub fn send_ice_candidates(&self, candidates_json: String) -> Result<(), String> {
+        let guard = self.active.lock().unwrap();
+        let Some(session) = guard.as_ref() else {
+            return Ok(());
+        };
+        if session.locked {
+            return Ok(());
+        }
+        if let Some(ref tx) = session.ice_tx {
+            let _ = tx.send(Zeroizing::new(candidates_json));
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +212,10 @@ fn derive_nostr_signer(kind: &str, code: &str) -> NostrSigningKey {
     }
 }
 
+fn derive_nostr_pubkey_hex(kind: &str, code: &str) -> String {
+    hex::encode(derive_nostr_signer(kind, code).verifying_key().to_bytes())
+}
+
 fn derive_aes_key(code: &str) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(sha256_bytes(&format!(
         "ghostmeet:v2:aes256:{}",
@@ -193,15 +223,15 @@ fn derive_aes_key(code: &str) -> Zeroizing<[u8; 32]> {
     )))
 }
 
-/// Compresses SDP with Deflate and encrypts with AES-256-GCM so payloads fit BEP 44 (<= 1000B).
+/// Compresses SDP/ICE payload with Deflate and encrypts with AES-256-GCM.
 fn pack_sdp(code: &str, sdp: &str) -> Result<Vec<u8>, String> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
     encoder
         .write_all(sdp.as_bytes())
-        .map_err(|e| format!("Failed to compress SDP: {}", e))?;
+        .map_err(|e| format!("Failed to compress payload: {}", e))?;
     let compressed = encoder
         .finish()
-        .map_err(|e| format!("Failed to finish SDP compression: {}", e))?;
+        .map_err(|e| format!("Failed to finish payload compression: {}", e))?;
 
     let key = derive_aes_key(code);
     let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|e| e.to_string())?;
@@ -210,7 +240,7 @@ fn pack_sdp(code: &str, sdp: &str) -> Result<Vec<u8>, String> {
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
         .encrypt(nonce, compressed.as_ref())
-        .map_err(|e| format!("Failed to encrypt SDP payload: {}", e))?;
+        .map_err(|e| format!("Failed to encrypt payload: {}", e))?;
 
     let mut payload = Vec::with_capacity(12 + ciphertext.len());
     payload.extend_from_slice(&nonce_bytes);
@@ -235,7 +265,7 @@ fn unpack_sdp(code: &str, payload: &[u8]) -> Result<Zeroizing<String>, String> {
     let mut sdp = String::new();
     decoder
         .read_to_string(&mut sdp)
-        .map_err(|e| format!("Failed to decompress SDP payload: {}", e))?;
+        .map_err(|e| format!("Failed to decompress payload: {}", e))?;
     Ok(Zeroizing::new(sdp))
 }
 
@@ -246,15 +276,21 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn build_nostr_event_json(kind: &str, code: &str, packed: &[u8], ttl_secs: u64) -> Option<String> {
-    let signer = derive_nostr_signer(kind, code);
+fn build_nostr_event(
+    channel: &str,
+    code: &str,
+    seq: u64,
+    packed: &[u8],
+) -> Option<(String, String)> {
+    let signer = derive_nostr_signer(channel, code);
     let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
     let created_at = unix_now_secs();
-    let expiration = (created_at + ttl_secs + 60).to_string();
-    let tag_hash = derive_nostr_tag(kind, code);
+    let expiration = (created_at + 900).to_string();
+    let tag_hash = derive_nostr_tag(channel, code);
+    let d_tag = format!("{}-{}", tag_hash, seq);
     let content = B64.encode(packed);
     let tags = json!([
-        ["d", tag_hash],
+        ["d", d_tag],
         ["t", tag_hash],
         ["expiration", expiration]
     ]);
@@ -287,84 +323,226 @@ fn build_nostr_event_json(kind: &str, code: &str, packed: &[u8], ttl_secs: u64) 
         "sig": sig_hex
     });
 
-    serde_json::to_string(&json!(["EVENT", event])).ok()
+    let event_json = serde_json::to_string(&json!(["EVENT", event])).ok()?;
+    Some((id_hex, event_json))
 }
 
-async fn publish_to_nostr_relay(relay_url: &'static str, event_msg: String) {
-    let Ok(Ok((mut ws, _))) =
-        tokio::time::timeout(Duration::from_secs(4), connect_async(relay_url)).await
-    else {
-        return;
-    };
-    let _ = ws.send(Message::Text(event_msg)).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    let _ = ws.close(None).await;
+struct OutboundQueue {
+    events: Mutex<Vec<(String, String)>>,
+    version_tx: watch::Sender<u64>,
+    acked_ids: Mutex<HashSet<String>>,
+    ok_notify: Notify,
 }
 
-async fn publish_to_all_relays(event_msg: String) {
-    let mut handles = Vec::with_capacity(NOSTR_RELAYS.len());
-    for &url in NOSTR_RELAYS {
-        let msg = event_msg.clone();
-        handles.push(tauri::async_runtime::spawn(async move {
-            publish_to_nostr_relay(url, msg).await;
-        }));
-    }
-    for h in handles {
-        let _ = h.await;
-    }
-}
-
-async fn watch_nostr_relay(
-    relay_url: &'static str,
-    watch_tag: String,
-    publish_event_opt: Option<String>,
-    code: String,
-    win_tx: mpsc::UnboundedSender<Zeroizing<String>>,
-) {
-    let Ok(Ok((mut ws, _))) =
-        tokio::time::timeout(Duration::from_secs(5), connect_async(relay_url)).await
-    else {
-        return;
-    };
-
-    if let Some(event_msg) = publish_event_opt {
-        let _ = ws.send(Message::Text(event_msg)).await;
+impl OutboundQueue {
+    fn new() -> Self {
+        let (version_tx, _) = watch::channel(0u64);
+        Self {
+            events: Mutex::new(Vec::new()),
+            version_tx,
+            acked_ids: Mutex::new(HashSet::new()),
+            ok_notify: Notify::new(),
+        }
     }
 
-    let since = unix_now_secs().saturating_sub(180);
-    let sub_id = format!("gm-{}", &watch_tag[..10]);
-    let req = json!([
-        "REQ",
-        sub_id,
+    fn push(&self, event_id: String, event_json: String) {
         {
-            "kinds": [30078],
-            "#t": [watch_tag],
-            "since": since
+            let mut guard = self.events.lock().unwrap();
+            if !guard.iter().any(|(id, _)| id == &event_id) {
+                guard.push((event_id, event_json));
+            }
         }
-    ]);
-    if ws.send(Message::Text(req.to_string())).await.is_err() {
-        return;
+        self.version_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    while let Some(Ok(msg)) = ws.next().await {
-        let Message::Text(text) = msg else {
+    fn snapshot_pending(&self, relay_acked: &HashSet<String>) -> Vec<(String, String)> {
+        let guard = self.events.lock().unwrap();
+        guard
+            .iter()
+            .filter(|(id, _)| !relay_acked.contains(id))
+            .cloned()
+            .collect()
+    }
+
+    fn mark_acked(&self, event_id: &str) {
+        self.acked_ids.lock().unwrap().insert(event_id.to_string());
+        self.ok_notify.notify_waiters();
+    }
+
+    async fn wait_for_ack(&self, event_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.ok_notify.notified();
+            if self.acked_ids.lock().unwrap().contains(event_id) {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, notified).await.is_err() {
+                return self.acked_ids.lock().unwrap().contains(event_id);
+            }
+        }
+    }
+}
+
+async fn run_nostr_relay_worker(
+    relay_url: &'static str,
+    watch_pubkeys: Vec<String>,
+    queue: Arc<OutboundQueue>,
+    code: String,
+    seen_events: Arc<Mutex<HashSet<String>>>,
+    in_tx: mpsc::UnboundedSender<(String, Zeroizing<String>)>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut relay_acked: HashSet<String> = HashSet::new();
+    let mut version_rx = queue.version_tx.subscribe();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        let conn_res = tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            res = tokio::time::timeout(Duration::from_secs(4), connect_async(relay_url)) => res,
+        };
+
+        let Ok(Ok((mut ws, _))) = conn_res else {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
             continue;
         };
-        let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else {
-            continue;
-        };
-        if arr.first().and_then(|v| v.as_str()) != Some("EVENT") || arr.len() < 3 {
+
+        let since = unix_now_secs().saturating_sub(3600);
+        let sub_id = format!("gm-{}", &watch_pubkeys[0][..8]);
+        let req = json!([
+            "REQ",
+            sub_id,
+            {
+                "authors": watch_pubkeys,
+                "kinds": [30078],
+                "since": since
+            }
+        ]);
+
+        if ws.send(Message::Text(req.to_string())).await.is_err() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
             continue;
         }
-        let Some(content_b64) = arr[2].get("content").and_then(|v| v.as_str()) else {
+
+        // Flush any events queued before or during reconnect
+        let pending = queue.snapshot_pending(&relay_acked);
+        let mut send_failed = false;
+        for (_, ev_json) in pending {
+            if ws.send(Message::Text(ev_json)).await.is_err() {
+                send_failed = true;
+                break;
+            }
+        }
+        if send_failed {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+            }
             continue;
-        };
-        let Ok(encrypted) = B64.decode(content_b64) else {
-            continue;
-        };
-        if let Ok(sdp) = unpack_sdp(&code, &encrypted) {
-            let _ = win_tx.send(sdp);
-            break;
+        }
+
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                let _ = ws.close(None).await;
+                return;
+            }
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+
+                _ = ping_interval.tick() => {
+                    if ws.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
+                }
+
+                Ok(()) = version_rx.changed() => {
+                    let to_send = queue.snapshot_pending(&relay_acked);
+                    let mut broke = false;
+                    for (_, ev_json) in to_send {
+                        if ws.send(Message::Text(ev_json)).await.is_err() {
+                            broke = true;
+                            break;
+                        }
+                    }
+                    if broke {
+                        break;
+                    }
+                }
+
+                frame = ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else {
+                                continue;
+                            };
+                            match arr.first().and_then(|v| v.as_str()) {
+                                Some("OK") if arr.len() >= 3 => {
+                                    if arr[2].as_bool() == Some(true) {
+                                        if let Some(id) = arr[1].as_str() {
+                                            relay_acked.insert(id.to_string());
+                                            queue.mark_acked(id);
+                                        }
+                                    }
+                                }
+                                Some("EVENT") if arr.len() >= 3 => {
+                                    let Some(ev_id) = arr[2].get("id").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    let Some(pubkey) = arr[2].get("pubkey").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    let Some(content_b64) = arr[2].get("content").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+
+                                    let is_new = {
+                                        let mut guard = seen_events.lock().unwrap();
+                                        guard.insert(ev_id.to_string())
+                                    };
+                                    if !is_new {
+                                        continue;
+                                    }
+
+                                    let Ok(encrypted) = B64.decode(content_b64) else {
+                                        continue;
+                                    };
+                                    if let Ok(decrypted) = unpack_sdp(&code, &encrypted) {
+                                        let _ = in_tx.send((pubkey.to_string(), decrypted));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
         }
     }
 }
@@ -443,6 +621,7 @@ pub fn start_host_session(
     let code_hash = derive_code_hash(&normalized);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let (lan_answer_tx, mut lan_answer_rx) = oneshot::channel::<Vec<u8>>();
+    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
 
     {
         let mut guard = app_state.p2p.active.lock().unwrap();
@@ -452,6 +631,7 @@ pub fn start_host_session(
             code_hash: code_hash.clone(),
             cancel_tx: Some(cancel_tx),
             answer_tx: None,
+            ice_tx: Some(ice_tx),
             locked: false,
         });
     }
@@ -459,6 +639,9 @@ pub fn start_host_session(
     app_state
         .lan
         .register_code_offer(&code_hash, packed_offer.clone(), lan_answer_tx);
+
+    let (lan_ice_tx, mut lan_ice_rx) = mpsc::unbounded_channel::<(bool, Vec<u8>)>();
+    app_state.lan.register_code_ice_waiter(&code_hash, lan_ice_tx);
 
     let full_token = format!("ghostmeet://{}", normalized);
     app_state.set_invite_countdown(true, ttl, Some(&full_token));
@@ -471,31 +654,44 @@ pub fn start_host_session(
         let _ = app.emit("invite-tick", ttl);
         let _ = app.emit(
             "p2p-status",
-            "Invite active across LAN + DHT + Decentralized Relays. Waiting for peer...",
+            "Invite live across LAN + DHT + 5 Relays. Share code...",
         );
 
-        let (win_tx, mut win_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
-
-        // Path C: Publish encrypted offer & subscribe for instant answer across decentralized Nostr relays
-        let offer_event = build_nostr_event_json("offer", &code_secret, &packed_offer, ttl);
-        let answer_tag = derive_nostr_tag("answer", &code_secret);
-        let mut relay_tasks = Vec::new();
-        for &relay_url in NOSTR_RELAYS {
-            let tx = win_tx.clone();
-            let tag = answer_tag.clone();
-            let code_clone = code_secret.to_string();
-            let pub_ev = offer_event.clone();
-            relay_tasks.push(tauri::async_runtime::spawn(async move {
-                watch_nostr_relay(relay_url, tag, pub_ev, code_clone, tx).await;
-            }));
+        let queue = Arc::new(OutboundQueue::new());
+        if let Some((offer_id, offer_ev)) = build_nostr_event("offer", &code_secret, 1, &packed_offer)
+        {
+            queue.push(offer_id, offer_ev);
         }
 
-        // Path B: Publish compressed+encrypted offer to pre-warmed BitTorrent Mainline DHT (BEP 44)
+        let knock_pk = derive_nostr_pubkey_hex("knock", &code_secret);
+        let answer_pk = derive_nostr_pubkey_hex("answer", &code_secret);
+        let ice_guest_pk = derive_nostr_pubkey_hex("ice-guest", &code_secret);
+        let watch_pubkeys = vec![knock_pk.clone(), answer_pk.clone(), ice_guest_pk.clone()];
+
+        let seen_events = Arc::new(Mutex::new(HashSet::new()));
+        let (relay_in_tx, mut relay_in_rx) = mpsc::unbounded_channel::<(String, Zeroizing<String>)>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut relay_tasks = Vec::with_capacity(NOSTR_RELAYS.len());
+        for &relay_url in NOSTR_RELAYS {
+            let task = tauri::async_runtime::spawn(run_nostr_relay_worker(
+                relay_url,
+                watch_pubkeys.clone(),
+                queue.clone(),
+                code_secret.to_string(),
+                seen_events.clone(),
+                relay_in_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+            relay_tasks.push(task);
+        }
+
+        // Mainline DHT BEP 44 secondary path
+        let (dht_ans_tx, mut dht_ans_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
         let dht_task = if packed_offer.len() <= BEP44_MAX_BYTES {
             let dht_cell_clone = dht_cell.clone();
             let offer_bytes = packed_offer.clone();
             let code_clone = code_secret.to_string();
-            let tx = win_tx.clone();
             Some(tauri::async_runtime::spawn(async move {
                 let Some(dht) = ensure_async_dht(&dht_cell_clone).await else {
                     return;
@@ -512,7 +708,7 @@ pub fn start_host_session(
                 loop {
                     poll.tick().await;
                     if let Some(sdp) = query_dht_first_valid(&dht, &answer_pubkey, &code_clone).await {
-                        let _ = tx.send(sdp);
+                        let _ = dht_ans_tx.send(sdp);
                         break;
                     }
                 }
@@ -527,75 +723,176 @@ pub fn start_host_session(
             Duration::from_secs(1),
         );
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         let mut lan_rx_active = true;
+        let mut dht_active = dht_task.is_some();
+        let mut knock_received = false;
+        let mut answer_received = false;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let mut post_answer_deadline: Option<tokio::time::Instant> = None;
+        let mut ice_seq = 1u64;
 
         loop {
+            let active_deadline = post_answer_deadline.or(grace_deadline);
+
             tokio::select! {
                 _ = &mut cancel_rx => {
-                    app_state.lan.clear_code_offer(&code_hash);
-                    app_state.set_invite_countdown(false, 0, None);
                     break;
                 }
 
                 res = &mut lan_answer_rx, if lan_rx_active => {
                     lan_rx_active = false;
-                    if let Ok(lan_enc) = res {
-                        if let Ok(answer_sdp) = unpack_sdp(&code_secret, &lan_enc) {
-                            clear_if_matching(&active_ref, session_id);
-                            app_state.lan.clear_code_offer(&code_hash);
-                            app_state.set_invite_countdown(false, 0, None);
-                            let _ = app.emit(
-                                "p2p-status",
-                                "LAN peer answered (<50ms)! Completing direct WebRTC...",
-                            );
-                            let _ = app.emit(
-                                "ghost-answer-received",
-                                SignalPayload {
-                                    code: format!("ghostmeet://{}", code_secret.as_str()),
-                                    sdp: answer_sdp.to_string(),
-                                },
-                            );
-                            break;
+                    if !answer_received {
+                        if let Ok(lan_enc) = res {
+                            if let Ok(answer_sdp) = unpack_sdp(&code_secret, &lan_enc) {
+                                answer_received = true;
+                                app_state.lan.clear_code_offer(&code_hash);
+                                app_state.set_invite_countdown(false, 0, None);
+                                dht_active = false;
+                                post_answer_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(25));
+                                let _ = app.emit(
+                                    "p2p-status",
+                                    "LAN peer answered! Opening encrypted WebRTC channel...",
+                                );
+                                let _ = app.emit(
+                                    "ghost-answer-received",
+                                    SignalPayload {
+                                        code: full_token.clone(),
+                                        sdp: answer_sdp.to_string(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
 
-                Some(answer_sdp) = win_rx.recv() => {
-                    clear_if_matching(&active_ref, session_id);
+                Some(answer_sdp) = dht_ans_rx.recv(), if dht_active && !answer_received => {
+                    answer_received = true;
+                    dht_active = false;
                     app_state.lan.clear_code_offer(&code_hash);
                     app_state.set_invite_countdown(false, 0, None);
+                    post_answer_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(25));
                     let _ = app.emit(
                         "p2p-status",
-                        "Peer answered! Locking invite code & establishing direct WebRTC...",
+                        "Peer answered via DHT! Opening encrypted P2P channel...",
                     );
                     let _ = app.emit(
                         "ghost-answer-received",
                         SignalPayload {
-                            code: format!("ghostmeet://{}", code_secret.as_str()),
+                            code: full_token.clone(),
                             sdp: answer_sdp.to_string(),
                         },
                     );
-                    break;
                 }
 
-                _ = tick_interval.tick() => {
-                    let elapsed = start_time.elapsed().as_secs();
-                    if elapsed >= ttl {
-                        clear_if_matching(&active_ref, session_id);
+                Some((pubkey, payload)) = relay_in_rx.recv() => {
+                    if pubkey == knock_pk && !answer_received && !knock_received {
+                        knock_received = true;
+                        let _ = app.emit(
+                            "p2p-status",
+                            "Peer found your code — completing encrypted handshake...",
+                        );
+                    } else if pubkey == answer_pk && !answer_received {
+                        answer_received = true;
+                        dht_active = false;
                         app_state.lan.clear_code_offer(&code_hash);
                         app_state.set_invite_countdown(false, 0, None);
-                        let _ = app.emit("invite-tick", 0u64);
-                        let _ = app.emit("p2p-status", "Code expired. Ephemeral listener destroyed.");
-                        let _ = app.emit("invite-expired", format!("ghostmeet://{}", code_secret.as_str()));
-                        break;
+                        post_answer_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(25));
+                        let _ = app.emit(
+                            "p2p-status",
+                            "Peer answered! Locking code & establishing encrypted P2P...",
+                        );
+                        let _ = app.emit(
+                            "ghost-answer-received",
+                            SignalPayload {
+                                code: full_token.clone(),
+                                sdp: payload.to_string(),
+                            },
+                        );
+                    } else if pubkey == ice_guest_pk {
+                        let _ = app.emit(
+                            "ghost-ice-received",
+                            IceSignalPayload {
+                                code: full_token.clone(),
+                                candidates: payload.to_string(),
+                            },
+                        );
                     }
+                }
 
-                    let remaining = ttl - elapsed;
-                    app_state.set_invite_countdown(true, remaining, None);
-                    let _ = app.emit("invite-tick", remaining);
+                Some((from_host, enc_ice)) = lan_ice_rx.recv() => {
+                    if !from_host {
+                        if let Ok(cand_json) = unpack_sdp(&code_secret, &enc_ice) {
+                            let _ = app.emit(
+                                "ghost-ice-received",
+                                IceSignalPayload {
+                                    code: full_token.clone(),
+                                    candidates: cand_json.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                Some(local_ice_json) = ice_rx.recv() => {
+                    if let Ok(packed) = pack_sdp(&code_secret, &local_ice_json) {
+                        let seq = ice_seq;
+                        ice_seq += 1;
+                        if let Some((ev_id, ev_json)) = build_nostr_event("ice-host", &code_secret, seq, &packed) {
+                            queue.push(ev_id, ev_json);
+                        }
+                        app_state.lan.send_lan_code_ice(None, &code_hash, true, &packed).await;
+                    }
+                }
+
+                _ = tick_interval.tick(), if !answer_received && grace_deadline.is_none() => {
+                    let elapsed = start_time.elapsed().as_secs();
+                    if elapsed >= ttl {
+                        if knock_received {
+                            grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+                            let _ = app.emit("invite-tick", 1u64);
+                            let _ = app.emit(
+                                "p2p-status",
+                                "Peer is completing handshake — holding invite open briefly...",
+                            );
+                        } else {
+                            clear_if_matching(&active_ref, session_id);
+                            let _ = app.emit("invite-tick", 0u64);
+                            let _ = app.emit("p2p-status", "Code expired. Ephemeral listener destroyed.");
+                            let _ = app.emit("invite-expired", full_token.clone());
+                            break;
+                        }
+                    } else {
+                        let remaining = ttl - elapsed;
+                        app_state.set_invite_countdown(true, remaining, None);
+                        let _ = app.emit("invite-tick", remaining);
+                    }
+                }
+
+                _ = async {
+                    if let Some(deadline) = active_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if !answer_received {
+                        clear_if_matching(&active_ref, session_id);
+                        let _ = app.emit("invite-tick", 0u64);
+                        let _ = app.emit("p2p-status", "Code expired before peer completed handshake.");
+                        let _ = app.emit("invite-expired", full_token.clone());
+                    } else {
+                        clear_if_matching(&active_ref, session_id);
+                    }
+                    break;
                 }
             }
         }
+
+        let _ = shutdown_tx.send(true);
+        app_state.lan.clear_code_offer(&code_hash);
+        app_state.lan.clear_code_ice_waiter(&code_hash);
+        app_state.set_invite_countdown(false, 0, None);
 
         for h in relay_tasks {
             h.abort();
@@ -624,6 +921,7 @@ pub fn start_guest_session(
     let code_hash = derive_code_hash(&normalized);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
+    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
 
     {
         let mut guard = app_state.p2p.active.lock().unwrap();
@@ -633,31 +931,60 @@ pub fn start_guest_session(
             code_hash: code_hash.clone(),
             cancel_tx: Some(cancel_tx),
             answer_tx: Some(answer_tx),
+            ice_tx: Some(ice_tx),
             locked: false,
         });
     }
 
+    let (lan_ice_tx, mut lan_ice_rx) = mpsc::unbounded_channel::<(bool, Vec<u8>)>();
+    app_state.lan.register_code_ice_waiter(&code_hash, lan_ice_tx);
+
     let active_ref = app_state.p2p.active.clone();
     let dht_cell = app_state.p2p.dht.clone();
     let code_secret = Zeroizing::new(normalized);
+    let full_token = format!("ghostmeet://{}", code_secret.as_str());
 
     tauri::async_runtime::spawn(async move {
         let _ = app.emit(
             "p2p-status",
-            "Locating host via LAN + Mainline DHT + Decentralized Relays...",
+            "Locating host across LAN + DHT + 5 Decentralized Relays...",
         );
 
-        let (win_tx, mut win_rx) = mpsc::unbounded_channel::<(Option<std::net::SocketAddr>, Zeroizing<String>)>();
+        let queue = Arc::new(OutboundQueue::new());
+        let offer_pk = derive_nostr_pubkey_hex("offer", &code_secret);
+        let ice_host_pk = derive_nostr_pubkey_hex("ice-host", &code_secret);
+        let watch_pubkeys = vec![offer_pk.clone(), ice_host_pk.clone()];
 
-        // Path A: Instant LAN UDP query (< 50ms on same Wi-Fi)
+        let seen_events = Arc::new(Mutex::new(HashSet::new()));
+        let (relay_in_tx, mut relay_in_rx) = mpsc::unbounded_channel::<(String, Zeroizing<String>)>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut relay_tasks = Vec::with_capacity(NOSTR_RELAYS.len());
+        for &relay_url in NOSTR_RELAYS {
+            let task = tauri::async_runtime::spawn(run_nostr_relay_worker(
+                relay_url,
+                watch_pubkeys.clone(),
+                queue.clone(),
+                code_secret.to_string(),
+                seen_events.clone(),
+                relay_in_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+            relay_tasks.push(task);
+        }
+
+        // Fast LAN UDP + DHT offer lookups running alongside Nostr relays
+        let (offer_win_tx, mut offer_win_rx) =
+            mpsc::unbounded_channel::<(Option<SocketAddr>, Zeroizing<String>)>();
+
         let lan_state = app_state.lan.clone();
         let lan_hash = code_hash.clone();
         let lan_code = code_secret.to_string();
-        let lan_tx = win_tx.clone();
+        let lan_tx = offer_win_tx.clone();
         let lan_task = tauri::async_runtime::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 if let Some((host_addr, enc)) =
-                    lan_state.query_lan_code(&lan_hash, Duration::from_millis(600)).await
+                    lan_state.query_lan_code(&lan_hash, Duration::from_millis(500)).await
                 {
                     if let Ok(sdp) = unpack_sdp(&lan_code, &enc) {
                         let _ = lan_tx.send((Some(host_addr), sdp));
@@ -667,29 +994,9 @@ pub fn start_guest_session(
             }
         });
 
-        // Path C: Public decentralized Nostr relays (< 500ms worldwide)
-        let offer_tag = derive_nostr_tag("offer", &code_secret);
-        let (nostr_tx, mut nostr_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
-        let mut relay_tasks = Vec::new();
-        for &relay_url in NOSTR_RELAYS {
-            let tx = nostr_tx.clone();
-            let tag = offer_tag.clone();
-            let code_clone = code_secret.to_string();
-            relay_tasks.push(tauri::async_runtime::spawn(async move {
-                watch_nostr_relay(relay_url, tag, None, code_clone, tx).await;
-            }));
-        }
-        let bridge_tx = win_tx.clone();
-        let nostr_bridge = tauri::async_runtime::spawn(async move {
-            if let Some(sdp) = nostr_rx.recv().await {
-                let _ = bridge_tx.send((None, sdp));
-            }
-        });
-
-        // Path B: Pre-warmed BitTorrent Mainline DHT BEP 44
         let dht_cell_clone = dht_cell.clone();
         let dht_code = code_secret.to_string();
-        let dht_tx = win_tx.clone();
+        let dht_tx = offer_win_tx.clone();
         let dht_task = tauri::async_runtime::spawn(async move {
             let Some(dht) = ensure_async_dht(&dht_cell_clone).await else {
                 return;
@@ -708,130 +1015,235 @@ pub fn start_guest_session(
             }
         });
 
-        let found_host_addr: Option<std::net::SocketAddr>;
+        let mut found_host_addr: Option<SocketAddr> = None;
+        let mut offer_found = false;
+        let mut pending_host_ice: Vec<String> = Vec::new();
+        let offer_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                clear_if_matching(&active_ref, session_id);
-                lan_task.abort();
-                nostr_bridge.abort();
-                dht_task.abort();
-                for h in relay_tasks { h.abort(); }
-                return;
-            }
-            Some((lan_addr, offer_sdp)) = win_rx.recv() => {
-                found_host_addr = lan_addr;
-                let _ = app.emit(
-                    "p2p-status",
-                    if lan_addr.is_some() {
-                        "Host located on local Wi-Fi! Completing DTLS-SRTP handshake..."
-                    } else {
-                        "Host located! Generating DTLS-SRTP WebRTC answer..."
-                    },
-                );
-                let _ = app.emit(
-                    "ghost-offer-received",
-                    SignalPayload {
-                        code: format!("ghostmeet://{}", code_secret.as_str()),
-                        sdp: offer_sdp.to_string(),
-                    },
-                );
-            }
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                clear_if_matching(&active_ref, session_id);
-                lan_task.abort();
-                nostr_bridge.abort();
-                dht_task.abort();
-                for h in relay_tasks { h.abort(); }
-                let _ = app.emit(
-                    "p2p-status",
-                    "Invite code timed out or not found. Try Manual SDP Fallback.",
-                );
-                let _ = app.emit("invite-expired", format!("ghostmeet://{}", code_secret.as_str()));
-                return;
+        while !offer_found {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = shutdown_tx.send(true);
+                    lan_task.abort();
+                    dht_task.abort();
+                    for h in relay_tasks { h.abort(); }
+                    app_state.lan.clear_code_ice_waiter(&code_hash);
+                    clear_if_matching(&active_ref, session_id);
+                    return;
+                }
+
+                Some((lan_addr, offer_sdp)) = offer_win_rx.recv() => {
+                    found_host_addr = lan_addr;
+                    offer_found = true;
+                    let _ = app.emit(
+                        "p2p-status",
+                        if lan_addr.is_some() {
+                            "Host located on local Wi-Fi! Completing DTLS-SRTP handshake..."
+                        } else {
+                            "Host located! Generating encrypted DTLS-SRTP answer..."
+                        },
+                    );
+                    let _ = app.emit(
+                        "ghost-offer-received",
+                        SignalPayload {
+                            code: full_token.clone(),
+                            sdp: offer_sdp.to_string(),
+                        },
+                    );
+                }
+
+                Some((pubkey, payload)) = relay_in_rx.recv() => {
+                    if pubkey == offer_pk {
+                        offer_found = true;
+                        let _ = app.emit(
+                            "p2p-status",
+                            "Host located! Generating encrypted DTLS-SRTP answer...",
+                        );
+                        let _ = app.emit(
+                            "ghost-offer-received",
+                            SignalPayload {
+                                code: full_token.clone(),
+                                sdp: payload.to_string(),
+                            },
+                        );
+                    } else if pubkey == ice_host_pk {
+                        pending_host_ice.push(payload.to_string());
+                    }
+                }
+
+                Some((from_host, enc_ice)) = lan_ice_rx.recv() => {
+                    if from_host {
+                        if let Ok(cand_json) = unpack_sdp(&code_secret, &enc_ice) {
+                            pending_host_ice.push(cand_json.to_string());
+                        }
+                    }
+                }
+
+                _ = tokio::time::sleep_until(offer_deadline) => {
+                    let _ = shutdown_tx.send(true);
+                    lan_task.abort();
+                    dht_task.abort();
+                    for h in relay_tasks { h.abort(); }
+                    app_state.lan.clear_code_ice_waiter(&code_hash);
+                    clear_if_matching(&active_ref, session_id);
+                    let _ = app.emit(
+                        "p2p-status",
+                        "Invite code timed out or not found. Verify code or use Manual SDP.",
+                    );
+                    let _ = app.emit("invite-expired", full_token);
+                    return;
+                }
             }
         }
 
         lan_task.abort();
-        nostr_bridge.abort();
         dht_task.abort();
+
+        // Send immediate knock over the already-open Nostr relay sockets so host holds offer open
+        if let Ok(knock_packed) = pack_sdp(&code_secret, "gm-knock") {
+            if let Some((knock_id, knock_ev)) = build_nostr_event("knock", &code_secret, 1, &knock_packed) {
+                queue.push(knock_id, knock_ev);
+            }
+        }
+
+        // Flush any host ICE trickle candidates that arrived right before offer-received finished
+        for cand_json in pending_host_ice.drain(..) {
+            let _ = app.emit(
+                "ghost-ice-received",
+                IceSignalPayload {
+                    code: full_token.clone(),
+                    candidates: cand_json,
+                },
+            );
+        }
+
+        // Phase 2 + 3: keep relays open to publish Guest Answer instantly and exchange live trickle ICE
+        let answer_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut answer_sent = false;
+        let mut post_answer_deadline: Option<tokio::time::Instant> = None;
+        let mut ice_seq = 1u64;
+
+        loop {
+            let current_deadline = if answer_sent {
+                post_answer_deadline.unwrap_or_else(tokio::time::Instant::now)
+            } else {
+                answer_deadline
+            };
+
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    break;
+                }
+
+                Some(answer_sdp) = answer_rx.recv(), if !answer_sent => {
+                    let packed_answer = match pack_sdp(&code_secret, &answer_sdp) {
+                        Ok(enc) => enc,
+                        Err(err) => {
+                            let _ = app.emit("p2p-status", format!("Answer encryption error: {}", err));
+                            break;
+                        }
+                    };
+                    answer_sent = true;
+                    post_answer_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(25));
+
+                    let _ = app.emit(
+                        "p2p-status",
+                        "Encrypted answer sent — establishing direct P2P path...",
+                    );
+
+                    if let Some((ans_id, ans_ev)) = build_nostr_event("answer", &code_secret, 1, &packed_answer) {
+                        queue.push(ans_id.clone(), ans_ev);
+                        let q_ack = queue.clone();
+                        let app_ack = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if q_ack.wait_for_ack(&ans_id, Duration::from_millis(2500)).await {
+                                let _ = app_ack.emit(
+                                    "p2p-status",
+                                    "Relays confirmed answer — negotiating encrypted WebRTC...",
+                                );
+                            }
+                        });
+                    }
+
+                    if let Some(host_addr) = found_host_addr {
+                        let lan = app_state.lan.clone();
+                        let hash = code_hash.clone();
+                        let bytes = packed_answer.clone();
+                        tauri::async_runtime::spawn(async move {
+                            lan.send_lan_code_answer(host_addr, &hash, &bytes).await;
+                        });
+                    }
+
+                    if packed_answer.len() <= BEP44_MAX_BYTES {
+                        let dht_cell_clone = dht_cell.clone();
+                        let dht_code = code_secret.to_string();
+                        let bytes = packed_answer;
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(dht) = ensure_async_dht(&dht_cell_clone).await {
+                                let signer = derive_dht_signer("answer", &dht_code);
+                                let seq = unix_now_secs() as i64;
+                                let item = MutableItem::new(signer, &bytes, seq, None);
+                                let _ = dht.put_mutable(item, None).await;
+                            }
+                        });
+                    }
+                }
+
+                Some((pubkey, payload)) = relay_in_rx.recv() => {
+                    if pubkey == ice_host_pk {
+                        let _ = app.emit(
+                            "ghost-ice-received",
+                            IceSignalPayload {
+                                code: full_token.clone(),
+                                candidates: payload.to_string(),
+                            },
+                        );
+                    }
+                }
+
+                Some((from_host, enc_ice)) = lan_ice_rx.recv() => {
+                    if from_host {
+                        if let Ok(cand_json) = unpack_sdp(&code_secret, &enc_ice) {
+                            let _ = app.emit(
+                                "ghost-ice-received",
+                                IceSignalPayload {
+                                    code: full_token.clone(),
+                                    candidates: cand_json.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                Some(local_ice_json) = ice_rx.recv() => {
+                    if let Ok(packed) = pack_sdp(&code_secret, &local_ice_json) {
+                        let seq = ice_seq;
+                        ice_seq += 1;
+                        if let Some((ev_id, ev_json)) = build_nostr_event("ice-guest", &code_secret, seq, &packed) {
+                            queue.push(ev_id, ev_json);
+                        }
+                        app_state
+                            .lan
+                            .send_lan_code_ice(found_host_addr, &code_hash, false, &packed)
+                            .await;
+                    }
+                }
+
+                _ = tokio::time::sleep_until(current_deadline) => {
+                    if !answer_sent {
+                        let _ = app.emit("p2p-status", "Timed out generating WebRTC answer.");
+                    }
+                    break;
+                }
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        app_state.lan.clear_code_ice_waiter(&code_hash);
+        clear_if_matching(&active_ref, session_id);
         for h in relay_tasks {
             h.abort();
         }
-
-        // Wait for frontend's generated WebRTC answer SDP
-        let answer_sdp = tokio::select! {
-            _ = &mut cancel_rx => {
-                clear_if_matching(&active_ref, session_id);
-                return;
-            }
-            maybe_ans = answer_rx.recv() => {
-                match maybe_ans {
-                    Some(sdp) => sdp,
-                    None => {
-                        clear_if_matching(&active_ref, session_id);
-                        return;
-                    }
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_secs(12)) => {
-                clear_if_matching(&active_ref, session_id);
-                let _ = app.emit("p2p-status", "Timed out generating WebRTC answer.");
-                return;
-            }
-        };
-
-        let packed_answer = match pack_sdp(&code_secret, &answer_sdp) {
-            Ok(enc) => enc,
-            Err(err) => {
-                clear_if_matching(&active_ref, session_id);
-                let _ = app.emit("p2p-status", format!("Answer encryption error: {}", err));
-                return;
-            }
-        };
-
-        let _ = app.emit(
-            "p2p-status",
-            "Encrypted answer sent. Completing direct WebRTC handshake...",
-        );
-
-        // Publish answer concurrently over LAN (if discovered on LAN), Nostr relays, and Mainline DHT
-        let mut pub_tasks = Vec::new();
-
-        if let Some(host_addr) = found_host_addr {
-            let lan = app_state.lan.clone();
-            let hash = code_hash.clone();
-            let bytes = packed_answer.clone();
-            pub_tasks.push(tauri::async_runtime::spawn(async move {
-                lan.send_lan_code_answer(host_addr, &hash, &bytes).await;
-            }));
-        }
-
-        if let Some(answer_event) = build_nostr_event_json("answer", &code_secret, &packed_answer, 120) {
-            pub_tasks.push(tauri::async_runtime::spawn(async move {
-                publish_to_all_relays(answer_event).await;
-            }));
-        }
-
-        if packed_answer.len() <= BEP44_MAX_BYTES {
-            let dht_cell_clone = dht_cell.clone();
-            let dht_code = code_secret.to_string();
-            let bytes = packed_answer;
-            pub_tasks.push(tauri::async_runtime::spawn(async move {
-                if let Some(dht) = ensure_async_dht(&dht_cell_clone).await {
-                    let signer = derive_dht_signer("answer", &dht_code);
-                    let seq = unix_now_secs() as i64;
-                    let item = MutableItem::new(signer, &bytes, seq, None);
-                    let _ = dht.put_mutable(item, None).await;
-                }
-            }));
-        }
-
-        for h in pub_tasks {
-            let _ = h.await;
-        }
-
-        clear_if_matching(&active_ref, session_id);
     });
 
     Ok(())

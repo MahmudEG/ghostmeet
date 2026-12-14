@@ -43,6 +43,59 @@ fn publish_guest_answer(
 }
 
 #[tauri::command]
+fn send_p2p_ice(
+    state: State<'_, Arc<state::AppState>>,
+    candidates_json: String,
+) -> Result<(), String> {
+    state.p2p.send_ice_candidates(candidates_json)
+}
+
+#[tauri::command]
+fn send_lan_invite(
+    state: State<'_, Arc<state::AppState>>,
+    peer_id: String,
+    room_name: String,
+    is_group: bool,
+    offer_sdp: String,
+) -> Result<String, String> {
+    state.lan.send_invite(peer_id, room_name, is_group, offer_sdp)
+}
+
+#[tauri::command]
+fn accept_lan_invite(
+    state: State<'_, Arc<state::AppState>>,
+    invite_id: String,
+    answer_sdp: String,
+) -> Result<(), String> {
+    state.lan.accept_invite(invite_id, answer_sdp)
+}
+
+#[tauri::command]
+fn decline_lan_invite(
+    state: State<'_, Arc<state::AppState>>,
+    invite_id: String,
+) -> Result<(), String> {
+    state.lan.decline_invite(invite_id)
+}
+
+#[tauri::command]
+fn cancel_lan_invite(
+    state: State<'_, Arc<state::AppState>>,
+    invite_id: String,
+) -> Result<(), String> {
+    state.lan.cancel_invite(invite_id)
+}
+
+#[tauri::command]
+fn send_lan_ice(
+    state: State<'_, Arc<state::AppState>>,
+    invite_id: String,
+    candidate_json: String,
+) -> Result<(), String> {
+    state.lan.send_invite_ice(invite_id, candidate_json)
+}
+
+#[tauri::command]
 fn lock_and_close_discovery(state: State<'_, Arc<state::AppState>>) -> Result<(), String> {
     state.p2p.lock_and_close();
     state.set_invite_countdown(false, 0, None);
@@ -184,6 +237,12 @@ fn main() {
             start_host_session,
             join_with_code,
             publish_guest_answer,
+            send_p2p_ice,
+            send_lan_invite,
+            accept_lan_invite,
+            decline_lan_invite,
+            cancel_lan_invite,
+            send_lan_ice,
             lock_and_close_discovery,
             start_lan_discovery,
             get_lan_peers,

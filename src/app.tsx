@@ -61,6 +61,36 @@ interface SignalPayload {
   sdp: string;
 }
 
+interface IceSignalPayload {
+  code: string;
+  candidates: string;
+}
+
+interface IncomingLanInvite {
+  invite_id: string;
+  from_peer_id: string;
+  from_name: string;
+  room_name: string;
+  is_group: boolean;
+  offer_sdp: string;
+}
+
+interface LanInviteAcceptedEvent {
+  invite_id: string;
+  from_name: string;
+  answer_sdp: string;
+}
+
+interface LanInviteDeclinedEvent {
+  invite_id: string;
+  from_name: string;
+}
+
+interface LanInviteIceEvent {
+  invite_id: string;
+  candidate_json: string;
+}
+
 interface LocalPeerInfo {
   name: string;
   ip: string;
@@ -118,6 +148,7 @@ interface PendingInvite {
   code: string;
   ttlSecs: number;
   options: InviteOptions;
+  answered: boolean;
 }
 
 interface SpeechRecognitionResultAlternativeLike {
@@ -266,11 +297,19 @@ export default function App() {
   const [aiError, setAiError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [reconnectingPeer, setReconnectingPeer] = useState<string | null>(null);
+  const [incomingLanInvite, setIncomingLanInvite] = useState<IncomingLanInvite | null>(null);
+  const [outgoingLanNotice, setOutgoingLanNotice] = useState<{
+    inviteId: string;
+    peerName: string;
+  } | null>(null);
+  const [isAcceptingLan, setIsAcceptingLan] = useState(false);
 
   // Refs for fresh async access
   const peersRef = useRef<Map<string, PeerLink>>(new Map());
   const pendingInviteRef = useRef<PendingInvite | null>(null);
   const joiningLinkRef = useRef<PeerLink | null>(null);
+  const pendingLanInvitesRef = useRef<Map<string, PeerLink>>(new Map());
+  const pendingLanIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const loopbackRef = useRef<LoopbackSession | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -597,6 +636,12 @@ export default function App() {
           closePeerLink(joiningLinkRef.current);
           joiningLinkRef.current = null;
         }
+        pendingLanInvitesRef.current.forEach((link, inviteId) => {
+          invoke("cancel_lan_invite", { inviteId }).catch(() => {});
+          closePeerLink(link);
+        });
+        pendingLanInvitesRef.current.clear();
+        pendingLanIceRef.current.clear();
         if (loopbackRef.current) {
           loopbackRef.current.close();
           loopbackRef.current = null;
@@ -648,6 +693,9 @@ export default function App() {
         setCallSeconds(0);
         setIncomingCallAlert(null);
         setReconnectingPeer(null);
+        setIncomingLanInvite(null);
+        setOutgoingLanNotice(null);
+        setIsAcceptingLan(false);
         setIsBusy(false);
         setTransport("none");
         setRoomName("Ephemeral Chat");
@@ -951,11 +999,22 @@ export default function App() {
           if (joiningLinkRef.current?.id === link.id) {
             closePeerLink(link);
             joiningLinkRef.current = null;
+            invoke("lock_and_close_discovery").catch(() => {});
             setIsBusy(false);
-            setJoinStatus("NAT traversal timed out — try Manual SDP Fallback or Rescan LAN.");
-            setShowManualFallback(true);
+            setJoinStatus(
+              "Direct P2P handshake could not complete — click Retry below or try Manual SDP."
+            );
           }
           return;
+        }
+
+        for (const [invId, lanLink] of pendingLanInvitesRef.current.entries()) {
+          if (lanLink.id === link.id) {
+            pendingLanInvitesRef.current.delete(invId);
+            setOutgoingLanNotice((curr) => (curr?.inviteId === invId ? null : curr));
+            closePeerLink(link);
+            return;
+          }
         }
 
         const wasConnected = peersRef.current.has(link.id);
@@ -1063,6 +1122,15 @@ export default function App() {
 
         if (joiningLinkRef.current?.id === link.id) {
           joiningLinkRef.current = null;
+          invoke("lock_and_close_discovery").catch(() => {});
+        }
+
+        for (const [invId, lanLink] of pendingLanInvitesRef.current.entries()) {
+          if (lanLink.id === link.id) {
+            pendingLanInvitesRef.current.delete(invId);
+            pendingLanIceRef.current.delete(invId);
+            setOutgoingLanNotice((curr) => (curr?.inviteId === invId ? null : curr));
+          }
         }
 
         setIsBusy(false);
@@ -1341,6 +1409,39 @@ export default function App() {
     syncPeerSummaries,
   ]);
 
+  const attachP2pIceTrickler = useCallback((link: PeerLink) => {
+    let buffer: RTCIceCandidateInit[] = [];
+    let flushTimer: number | null = null;
+
+    const flush = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (buffer.length === 0 || link.hasOpened) {
+        buffer = [];
+        return;
+      }
+      const batch = buffer;
+      buffer = [];
+      invoke("send_p2p_ice", {
+        candidatesJson: JSON.stringify(batch),
+      }).catch(() => {});
+    };
+
+    link.pc.onicecandidate = (iceEv) => {
+      if (link.hasOpened) return;
+      if (iceEv.candidate) {
+        buffer.push(iceEv.candidate.toJSON());
+        if (flushTimer === null) {
+          flushTimer = window.setTimeout(flush, 180);
+        }
+      } else {
+        flush();
+      }
+    };
+  }, []);
+
   const generateFreshInvite = useCallback(
     async (opts: InviteOptions = inviteOptionsRef.current, pregeneratedCode?: string) => {
       teardownPendingInvite();
@@ -1352,7 +1453,7 @@ export default function App() {
       setManualAnswerToken("");
       setInviteTotalSecs(opts.ttlSecs);
       setSecondsLeft(opts.ttlSecs);
-      setInviteStatus("Generating single-use encrypted token & binding P2P listener...");
+      setInviteStatus("Generating single-use encrypted token & gathering P2P paths...");
 
       try {
         let code = pregeneratedCode;
@@ -1371,7 +1472,7 @@ export default function App() {
 
         const offer = await link.pc.createOffer();
         await link.pc.setLocalDescription(offer);
-        const completeOffer = await waitForIceGathering(link.pc);
+        const completeOffer = await waitForIceGathering(link.pc, 3000, false);
 
         setManualOfferToken(encodeSdpToken(completeOffer));
         pendingInviteRef.current = {
@@ -1379,6 +1480,7 @@ export default function App() {
           code,
           ttlSecs: opts.ttlSecs,
           options: opts,
+          answered: false,
         };
 
         try {
@@ -1387,6 +1489,7 @@ export default function App() {
             offerSdp: JSON.stringify(completeOffer),
             ttlSecs: opts.ttlSecs,
           });
+          attachP2pIceTrickler(link);
         } catch {
           setInviteStatus("Browser preview mode: use Manual SDP Fallback tab.");
           countdownTimerRef.current = window.setInterval(() => {
@@ -1409,6 +1512,7 @@ export default function App() {
     },
     [
       attachDataChannelToLink,
+      attachP2pIceTrickler,
       createChatPeerLink,
       syncBackendCallStatus,
       teardownPendingInvite,
@@ -1520,76 +1624,151 @@ export default function App() {
   const handleInviteLanPeer = async (peer: LanPeer) => {
     try {
       setBurnNotice(null);
+      const targetRoom =
+        viewRef.current === "home" ? `Wi-Fi Chat (${peer.name})` : roomNameRef.current;
+
       if (viewRef.current === "home") {
-        setRoomName(`Wi-Fi Chat (${peer.name})`);
-        roomNameRef.current = `Wi-Fi Chat (${peer.name})`;
+        setRoomName(targetRoom);
+        roomNameRef.current = targetRoom;
         setIsGroup(false);
         isGroupRef.current = false;
         setIsHost(true);
         isHostRef.current = true;
         setAllowPeerInvite(true);
+        allowPeerInviteRef.current = true;
+        setTransport("lan");
         setCallMode("chat");
         setView("chat");
       }
 
-      const ws = new WebSocket(peer.ws_url);
       const link = createChatPeerLink(peer.name, false, "lan");
-      link.ws = ws;
       const dc = link.pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
       attachDataChannelToLink(link, dc);
       setShowInviteModal(false);
 
+      const offer = await link.pc.createOffer();
+      await link.pc.setLocalDescription(offer);
+      const completeOffer = await waitForIceGathering(link.pc, 900, true);
+
+      const inviteId = await invoke<string>("send_lan_invite", {
+        peerId: peer.id,
+        roomName: targetRoom,
+        isGroup: isGroupRef.current,
+        offerSdp: JSON.stringify(completeOffer),
+      });
+
+      pendingLanInvitesRef.current.set(inviteId, link);
+      setOutgoingLanNotice({ inviteId, peerName: peer.name });
+
       link.pc.onicecandidate = (iceEv) => {
-        if (iceEv.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ice", candidate: iceEv.candidate.toJSON() }));
+        if (iceEv.candidate && !link.hasOpened) {
+          invoke("send_lan_ice", {
+            inviteId,
+            candidateJson: JSON.stringify(iceEv.candidate.toJSON()),
+          }).catch(() => {});
         }
       };
 
-      ws.onopen = async () => {
-        try {
-          const offer = await link.pc.createOffer();
-          await link.pc.setLocalDescription(offer);
-          ws.send(
-            JSON.stringify({
-              type: "offer",
-              sdp: offer,
-              from: displayNameRef.current,
-            })
-          );
-          appendChatMessage("system", "GhostMeet", `Invited ${peer.name} over local Wi-Fi...`);
-        } catch (err) {
-          setInviteStatus(`LAN invite failed: ${String(err)}`);
-        }
-      };
-
-      ws.onmessage = async (msgEv) => {
-        try {
-          const msg = JSON.parse(msgEv.data);
-          if (msg.type === "answer" && msg.sdp) {
-            await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-            while (link.pendingIce.length > 0) {
-              const cand = link.pendingIce.shift();
-              if (cand) await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-            }
-          } else if (msg.type === "ice" && msg.candidate) {
-            if (link.pc.remoteDescription) {
-              await link.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
-            } else {
-              link.pendingIce.push(msg.candidate);
-            }
-          }
-        } catch {
-          // Ignore malformed WS signal
-        }
-      };
-
-      ws.onerror = () => {
-        appendChatMessage("system", "GhostMeet", `Could not reach ${peer.name} on LAN.`);
-        closePeerLink(link);
-      };
+      appendChatMessage(
+        "system",
+        "GhostMeet",
+        `LAN invite sent to ${peer.name}. Waiting for them to press Accept...`
+      );
     } catch (err) {
-      setInviteStatus(`LAN connect failed: ${String(err)}`);
+      setInviteStatus(`LAN invite failed: ${String(err)}`);
+      appendChatMessage("system", "GhostMeet", `LAN invite failed: ${String(err)}`);
     }
+  };
+
+  const handleCancelOutgoingLanInvite = useCallback(() => {
+    setOutgoingLanNotice((curr) => {
+      if (curr) {
+        const link = pendingLanInvitesRef.current.get(curr.inviteId);
+        if (link) {
+          pendingLanInvitesRef.current.delete(curr.inviteId);
+          closePeerLink(link);
+        }
+        invoke("cancel_lan_invite", { inviteId: curr.inviteId }).catch(() => {});
+      }
+      return null;
+    });
+  }, [closePeerLink]);
+
+  const handleAcceptLanInvite = async () => {
+    const invite = incomingLanInvite;
+    if (!invite || isAcceptingLan) return;
+    setIsAcceptingLan(true);
+    setIncomingLanInvite(null);
+    setBurnNotice(null);
+
+    try {
+      if (viewRef.current !== "chat") {
+        const targetRoom = invite.is_group
+          ? invite.room_name
+          : `Wi-Fi Chat (${invite.from_name})`;
+        setRoomName(targetRoom);
+        roomNameRef.current = targetRoom;
+        setIsGroup(invite.is_group);
+        isGroupRef.current = invite.is_group;
+        setIsHost(false);
+        isHostRef.current = false;
+        setAllowPeerInvite(true);
+        allowPeerInviteRef.current = true;
+        setTransport("lan");
+        setCallMode("chat");
+        setView("chat");
+      }
+
+      const link = createChatPeerLink(invite.from_name, true, "lan");
+      pendingLanInvitesRef.current.set(invite.invite_id, link);
+      link.pc.ondatachannel = (dcEv) => attachDataChannelToLink(link, dcEv.channel);
+      link.pc.onicecandidate = (iceEv) => {
+        if (iceEv.candidate && !link.hasOpened) {
+          invoke("send_lan_ice", {
+            inviteId: invite.invite_id,
+            candidateJson: JSON.stringify(iceEv.candidate.toJSON()),
+          }).catch(() => {});
+        }
+      };
+
+      const offer = JSON.parse(invite.offer_sdp) as RTCSessionDescriptionInit;
+      await link.pc.setRemoteDescription(new RTCSessionDescription(offer));
+
+      const earlyIce = pendingLanIceRef.current.get(invite.invite_id) ?? [];
+      pendingLanIceRef.current.delete(invite.invite_id);
+      for (const cand of [...earlyIce, ...link.pendingIce]) {
+        await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+      }
+      link.pendingIce.length = 0;
+
+      const answer = await link.pc.createAnswer();
+      await link.pc.setLocalDescription(answer);
+      const completeAnswer = await waitForIceGathering(link.pc, 900, true);
+
+      await invoke("accept_lan_invite", {
+        inviteId: invite.invite_id,
+        answerSdp: JSON.stringify(completeAnswer),
+      });
+
+      appendChatMessage(
+        "system",
+        "GhostMeet",
+        `Accepted invite from ${invite.from_name}. Opening encrypted LAN chat...`
+      );
+    } catch (err) {
+      pendingLanInvitesRef.current.delete(invite.invite_id);
+      appendChatMessage("system", "GhostMeet", `Failed to accept LAN invite: ${String(err)}`);
+    } finally {
+      setIsAcceptingLan(false);
+    }
+  };
+
+  const handleDeclineLanInvite = () => {
+    if (!incomingLanInvite) return;
+    const id = incomingLanInvite.invite_id;
+    setIncomingLanInvite(null);
+    pendingLanIceRef.current.delete(id);
+    invoke("decline_lan_invite", { inviteId: id }).catch(() => {});
   };
 
   useEffect(() => {
@@ -1634,6 +1813,95 @@ export default function App() {
 
     const unlistenLanRemoved = listen<string>("lan-peer-removed", (ev) => {
       setLanPeers((prev) => prev.filter((p) => p.id !== ev.payload));
+    });
+
+    const unlistenLanInviteReceived = listen<IncomingLanInvite>("lan-invite-received", (ev) => {
+      setIncomingLanInvite(ev.payload);
+    });
+
+    const unlistenLanInviteAccepted = listen<LanInviteAcceptedEvent>(
+      "lan-invite-accepted",
+      async (ev) => {
+        const { invite_id, from_name, answer_sdp } = ev.payload;
+        setOutgoingLanNotice((curr) => (curr?.inviteId === invite_id ? null : curr));
+        const link = pendingLanInvitesRef.current.get(invite_id);
+        if (!link) return;
+
+        try {
+          link.name = from_name || link.name;
+          const answer = JSON.parse(answer_sdp) as RTCSessionDescriptionInit;
+          await link.pc.setRemoteDescription(new RTCSessionDescription(answer));
+          const buffered = pendingLanIceRef.current.get(invite_id) ?? [];
+          pendingLanIceRef.current.delete(invite_id);
+          for (const cand of [...buffered, ...link.pendingIce]) {
+            await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+          link.pendingIce.length = 0;
+          appendChatMessage(
+            "system",
+            "GhostMeet",
+            `${link.name} accepted! Opening encrypted LAN chat...`
+          );
+        } catch (err) {
+          appendChatMessage(
+            "system",
+            "GhostMeet",
+            `Failed to apply ${link.name}'s LAN answer: ${String(err)}`
+          );
+        }
+      }
+    );
+
+    const unlistenLanInviteDeclined = listen<LanInviteDeclinedEvent>(
+      "lan-invite-declined",
+      (ev) => {
+        const { invite_id, from_name } = ev.payload;
+        setOutgoingLanNotice((curr) => (curr?.inviteId === invite_id ? null : curr));
+        const link = pendingLanInvitesRef.current.get(invite_id);
+        if (link) {
+          pendingLanInvitesRef.current.delete(invite_id);
+          closePeerLink(link);
+        }
+        pendingLanIceRef.current.delete(invite_id);
+
+        if (peersRef.current.size === 0 && !pendingInviteRef.current) {
+          burnAndReset(false, `${from_name} declined the LAN invite.`);
+        } else {
+          appendChatMessage("system", "GhostMeet", `${from_name} declined the LAN invite.`);
+        }
+      }
+    );
+
+    const unlistenLanInviteCancelled = listen<string>("lan-invite-cancelled", (ev) => {
+      const id = ev.payload;
+      setIncomingLanInvite((curr) => (curr?.invite_id === id ? null : curr));
+      pendingLanIceRef.current.delete(id);
+      const link = pendingLanInvitesRef.current.get(id);
+      if (link) {
+        pendingLanInvitesRef.current.delete(id);
+        closePeerLink(link);
+      }
+    });
+
+    const unlistenLanInviteIce = listen<LanInviteIceEvent>("lan-invite-ice", async (ev) => {
+      const { invite_id, candidate_json } = ev.payload;
+      try {
+        const candidate = JSON.parse(candidate_json) as RTCIceCandidateInit;
+        const link = pendingLanInvitesRef.current.get(invite_id);
+        if (link) {
+          if (link.pc.remoteDescription) {
+            await link.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+          } else {
+            link.pendingIce.push(candidate);
+          }
+        } else {
+          const buf = pendingLanIceRef.current.get(invite_id) ?? [];
+          buf.push(candidate);
+          pendingLanIceRef.current.set(invite_id, buf);
+        }
+      } catch {
+        // Ignore malformed LAN ICE payload
+      }
     });
 
     const lanIncomingSessions = new Map<string, PeerLink>();
@@ -1695,20 +1963,23 @@ export default function App() {
     });
 
     const unlistenTick = listen<number>("invite-tick", (ev) => {
-      if (pendingInviteRef.current) {
+      if (pendingInviteRef.current && !pendingInviteRef.current.answered) {
         setSecondsLeft(ev.payload);
       }
     });
 
     const unlistenExpired = listen<string>("invite-expired", () => {
       if (pendingInviteRef.current) {
+        if (pendingInviteRef.current.answered) {
+          return;
+        }
         teardownPendingInvite();
         setInviteExpired(true);
         setSecondsLeft(0);
         setInviteStatus("Code expired. Click Generate Fresh Code to invite someone.");
       } else if (viewRef.current === "joining") {
         setIsBusy(false);
-        setJoinStatus("Code expired or unreachable. Try Manual SDP Fallback.");
+        setJoinStatus("Code expired or unreachable — click Retry or try Manual SDP.");
       }
     });
 
@@ -1721,19 +1992,24 @@ export default function App() {
     });
 
     const unlistenOffer = listen<SignalPayload>("ghost-offer-received", async (ev) => {
-      if (viewRef.current !== "joining") return;
+      if (viewRef.current !== "joining" || joiningLinkRef.current) return;
       try {
-        setJoinStatus("Host located! Completing direct DTLS-SRTP DataChannel handshake...");
+        setJoinStatus("Host located! Negotiating direct DTLS-SRTP + TURN paths...");
         const link = createChatPeerLink("Host", true, "dht");
         joiningLinkRef.current = link;
         link.pc.ondatachannel = (dcEv) => attachDataChannelToLink(link, dcEv.channel);
+        attachP2pIceTrickler(link);
 
         const offer = JSON.parse(ev.payload.sdp) as RTCSessionDescriptionInit;
         await link.pc.setRemoteDescription(new RTCSessionDescription(offer));
+        while (link.pendingIce.length > 0) {
+          const cand = link.pendingIce.shift();
+          if (cand) await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+        }
 
         const answer = await link.pc.createAnswer();
         await link.pc.setLocalDescription(answer);
-        const completeAnswer = await waitForIceGathering(link.pc);
+        const completeAnswer = await waitForIceGathering(link.pc, 2500, false);
 
         setManualAnswerToken(encodeSdpToken(completeAnswer));
         await invoke("publish_guest_answer", {
@@ -1747,15 +2023,52 @@ export default function App() {
 
     const unlistenAnswer = listen<SignalPayload>("ghost-answer-received", async (ev) => {
       const pending = pendingInviteRef.current;
-      if (!pending) return;
+      if (!pending || pending.answered) return;
       if (normalizeInviteToken(ev.payload.code) !== normalizeInviteToken(pending.code)) return;
 
+      pending.answered = true;
+      stopCountdownTimer();
       try {
         const answer = JSON.parse(ev.payload.sdp) as RTCSessionDescriptionInit;
         await pending.link.pc.setRemoteDescription(new RTCSessionDescription(answer));
-        setInviteStatus("Peer answered! Opening encrypted P2P chat...");
+        while (pending.link.pendingIce.length > 0) {
+          const cand = pending.link.pendingIce.shift();
+          if (cand) {
+            await pending.link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
+        }
+        setInviteStatus("Peer answered! Completing encrypted P2P connection...");
       } catch (err) {
+        pending.answered = false;
         setInviteStatus(`Failed to apply peer answer: ${String(err)}`);
+      }
+    });
+
+    const unlistenIce = listen<IceSignalPayload>("ghost-ice-received", async (ev) => {
+      try {
+        const candidates = JSON.parse(ev.payload.candidates) as RTCIceCandidateInit[];
+        if (!Array.isArray(candidates) || candidates.length === 0) return;
+
+        let targetLink: PeerLink | null = null;
+        if (
+          pendingInviteRef.current &&
+          normalizeInviteToken(ev.payload.code) === normalizeInviteToken(pendingInviteRef.current.code)
+        ) {
+          targetLink = pendingInviteRef.current.link;
+        } else if (joiningLinkRef.current) {
+          targetLink = joiningLinkRef.current;
+        }
+
+        if (!targetLink || targetLink.hasOpened) return;
+        for (const cand of candidates) {
+          if (targetLink.pc.remoteDescription) {
+            await targetLink.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          } else {
+            targetLink.pendingIce.push(cand);
+          }
+        }
+      } catch {
+        // Ignore malformed trickle ICE batch
       }
     });
 
@@ -1765,16 +2078,23 @@ export default function App() {
       unlistenMcpCreate.then((fn) => fn());
       unlistenLanFound.then((fn) => fn());
       unlistenLanRemoved.then((fn) => fn());
+      unlistenLanInviteReceived.then((fn) => fn());
+      unlistenLanInviteAccepted.then((fn) => fn());
+      unlistenLanInviteDeclined.then((fn) => fn());
+      unlistenLanInviteCancelled.then((fn) => fn());
+      unlistenLanInviteIce.then((fn) => fn());
       unlistenWsSignal.then((fn) => fn());
       unlistenTick.then((fn) => fn());
       unlistenExpired.then((fn) => fn());
       unlistenStatus.then((fn) => fn());
       unlistenOffer.then((fn) => fn());
       unlistenAnswer.then((fn) => fn());
+      unlistenIce.then((fn) => fn());
       if (
         peersRef.current.size > 0 ||
         pendingInviteRef.current !== null ||
         joiningLinkRef.current !== null ||
+        pendingLanInvitesRef.current.size > 0 ||
         loopbackRef.current !== null
       ) {
         burnAndReset(false);
@@ -1794,28 +2114,36 @@ export default function App() {
     setView("joining");
   };
 
-  const handleJoinWithCode = async (e: FormEvent) => {
-    e.preventDefault();
+  const executeJoinWithCode = async () => {
     const cleaned = guestCodeInput.trim();
     if (!cleaned) {
       setJoinStatus("Please enter an invite code.");
       return;
     }
 
+    if (joiningLinkRef.current) {
+      closePeerLink(joiningLinkRef.current);
+      joiningLinkRef.current = null;
+    }
+
     setIsHost(false);
     isHostRef.current = false;
     setIsBusy(true);
     setTransport("dht");
-    setJoinStatus("Locating peer via decentralized P2P network...");
+    setJoinStatus("Locating peer across LAN + DHT + Decentralized Relays...");
     syncBackendCallStatus("joining", 0, false, 0);
 
     try {
       await invoke("join_with_code", { code: cleaned });
     } catch (err) {
       setIsBusy(false);
-      setJoinStatus(`Automatic P2P unavailable (${String(err)}). Use Manual SDP Fallback.`);
-      setShowManualFallback(true);
+      setJoinStatus(`Automatic P2P unavailable (${String(err)}). Click Retry or expand Manual SDP.`);
     }
+  };
+
+  const handleJoinWithCode = async (e: FormEvent) => {
+    e.preventDefault();
+    await executeJoinWithCode();
   };
 
   const handleGuestManualOffer = async () => {
@@ -2208,6 +2536,48 @@ export default function App() {
         </div>
       </header>
 
+      {/* Incoming LAN Invite Prompt (Accept / Decline) */}
+      {incomingLanInvite && (
+        <div className="lan-invite-overlay" role="dialog" aria-modal="true" aria-label="Incoming LAN Invite">
+          <div className="lan-invite-toast">
+            <div className="lan-invite-info">
+              <span className="icon-pill emerald">
+                <Wifi size={18} />
+              </span>
+              <div>
+                <h3>Incoming Wi-Fi Chat Invite</h3>
+                <p className="muted">
+                  <strong>{incomingLanInvite.from_name}</strong> invited you to{" "}
+                  {incomingLanInvite.is_group
+                    ? `group "${incomingLanInvite.room_name}"`
+                    : "a direct RAM-only chat"}
+                </p>
+              </div>
+            </div>
+            <div className="lan-invite-actions">
+              <button
+                type="button"
+                className="btn-accept"
+                onClick={handleAcceptLanInvite}
+                disabled={isAcceptingLan}
+              >
+                <Check size={15} />
+                <span>{isAcceptingLan ? "Connecting..." : "Accept"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleDeclineLanInvite}
+                disabled={isAcceptingLan}
+              >
+                <X size={15} />
+                <span>Decline</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MCP Setup Modal */}
       {showMcpModal && (
         <div className="modal-backdrop" onClick={() => setShowMcpModal(false)}>
@@ -2488,6 +2858,25 @@ export default function App() {
 
             <p className="status-line">{joinStatus}</p>
 
+            {!isBusy &&
+              guestCodeInput.trim().length > 0 &&
+              (joinStatus.toLowerCase().includes("timed out") ||
+                joinStatus.toLowerCase().includes("expired") ||
+                joinStatus.toLowerCase().includes("unavailable") ||
+                joinStatus.toLowerCase().includes("could not complete") ||
+                joinStatus.toLowerCase().includes("failed")) && (
+                <div className="retry-row">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={executeJoinWithCode}
+                  >
+                    <RefreshCw size={14} />
+                    <span>Retry Automatic P2P</span>
+                  </button>
+                </div>
+              )}
+
             <details
               className="fallback-box"
               open={showManualFallback}
@@ -2657,6 +3046,28 @@ export default function App() {
                 </span>
               )}
             </div>
+
+            {outgoingLanNotice && (
+              <div className="outgoing-lan-banner">
+                <div className="incoming-call-info">
+                  <span className="icon-pill emerald">
+                    <Wifi size={16} />
+                  </span>
+                  <span>
+                    Waiting for <strong>{outgoingLanNotice.peerName}</strong> to press Accept on
+                    local Wi-Fi...
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={handleCancelOutgoingLanInvite}
+                >
+                  <X size={14} />
+                  <span>Cancel Invite</span>
+                </button>
+              </div>
+            )}
 
             {incomingCallAlert && callMode === "chat" && (
               <div className="incoming-call-banner">
