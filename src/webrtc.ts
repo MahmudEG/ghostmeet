@@ -6,21 +6,64 @@ export const ICE_SERVERS: RTCConfiguration = {
   ],
 };
 
+export type CallMode = "chat" | "audio" | "video";
+
+export interface InviteOptions {
+  ttlSecs: 60 | 120;
+  entryMode: "chat" | "call";
+  allowPeerInvite: boolean;
+}
+
+export interface PeerSummary {
+  peerId: string;
+  name: string;
+  callMode: CallMode;
+  hasVideo: boolean;
+  remoteStream: MediaStream | null;
+}
+
 export type GhostChannelMessage =
-  | { type: "chat"; id: string; text: string; ts: number }
-  | { type: "caption"; text: string; ts: number }
-  | { type: "burn" };
+  | {
+      type: "hello";
+      peerId: string;
+      name: string;
+      roomName: string;
+      isGroup: boolean;
+      callMode: CallMode;
+      allowPeerInvite: boolean;
+    }
+  | { type: "peer-list"; peers: Array<{ peerId: string; name: string }> }
+  | {
+      type: "mesh-signal";
+      from: string;
+      fromName: string;
+      to: string;
+      sdp: RTCSessionDescriptionInit;
+    }
+  | {
+      type: "chat";
+      id: string;
+      senderId: string;
+      senderName: string;
+      text: string;
+      ts: number;
+    }
+  | { type: "caption"; speaker: string; text: string; ts: number }
+  | { type: "call-state"; peerId: string; name: string; mode: CallMode }
+  | { type: "renegotiate"; from: string; sdp: RTCSessionDescriptionInit }
+  | { type: "burn"; from: string; fromName: string };
 
 export interface ChatMessage {
   id: string;
-  sender: "me" | "peer";
+  sender: "me" | "peer" | "system";
+  senderName: string;
   text: string;
   ts: number;
 }
 
 export interface TranscriptItem {
   id: string;
-  speaker: "You" | "Peer";
+  speaker: string;
   text: string;
   ts: number;
 }
@@ -29,8 +72,10 @@ export interface LoopbackSession {
   pcA: RTCPeerConnection;
   pcB: RTCPeerConnection;
   dcA: RTCDataChannel;
-  videoSender: RTCRtpSender | null;
   remoteStream: MediaStream;
+  attachMedia: (stream: MediaStream) => Promise<void>;
+  detachMedia: () => Promise<void>;
+  replaceVideoTrack: (track: MediaStreamTrack | null) => Promise<void>;
   close: () => void;
 }
 
@@ -123,6 +168,28 @@ export function waitForIceGathering(
   });
 }
 
+export async function getAudioOnlyStream(): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return new MediaStream();
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: false,
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+  } catch {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+    } catch {
+      return new MediaStream();
+    }
+  }
+}
+
 export async function getLocalMediaStream(): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) {
     return new MediaStream();
@@ -157,11 +224,7 @@ export async function getLocalMediaStream(): Promise<MediaStream> {
       try {
         return await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
       } catch {
-        try {
-          return await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
-        } catch {
-          return new MediaStream();
-        }
+        return getAudioOnlyStream();
       }
     }
   }
@@ -184,32 +247,20 @@ export function decodeSdpToken(token: string): RTCSessionDescriptionInit {
 }
 
 /**
- * Wires two in-memory RTCPeerConnection instances together locally so users can
- * test HD video, audio, screen share, DataChannel chat, captions, and Ollama notes solo.
+ * Starts a chat-first in-memory WebRTC DataChannel loopback with on-demand
+ * media attach/detach renegotiation so users can verify chat first, then click Voice or Video.
  */
 export async function createSoloLoopback(
-  localStream: MediaStream,
   onRemoteStream: (stream: MediaStream, hasVideo: boolean) => void,
   onChannelMessage: (msg: GhostChannelMessage) => void,
   onConnected: () => void
 ): Promise<LoopbackSession> {
   const pcA = new RTCPeerConnection(ICE_SERVERS);
   const pcB = new RTCPeerConnection(ICE_SERVERS);
-  const remoteStream = new MediaStream();
+  let remoteStream = new MediaStream();
   let dcBRef: RTCDataChannel | null = null;
-
   let videoSender: RTCRtpSender | null = null;
-  const videoTracks = localStream.getVideoTracks();
-  if (videoTracks.length > 0) {
-    videoSender = pcA.addTrack(videoTracks[0], localStream);
-  } else {
-    videoSender = pcA.addTransceiver("video", { direction: "sendrecv" }).sender;
-  }
-
-  const audioTracks = localStream.getAudioTracks();
-  if (audioTracks.length > 0) {
-    pcA.addTrack(audioTracks[0], localStream);
-  }
+  let audioSender: RTCRtpSender | null = null;
 
   pcB.ontrack = (event) => {
     if (event.streams && event.streams[0]) {
@@ -218,10 +269,19 @@ export async function createSoloLoopback(
           remoteStream.addTrack(track);
         }
       });
-    } else {
+    } else if (!remoteStream.getTracks().some((t) => t.id === event.track.id)) {
       remoteStream.addTrack(event.track);
     }
-    onRemoteStream(remoteStream, remoteStream.getVideoTracks().length > 0);
+
+    event.track.onended = () => {
+      const liveVideo = remoteStream
+        .getVideoTracks()
+        .some((t) => t.readyState === "live" && t.enabled);
+      onRemoteStream(remoteStream, liveVideo);
+    };
+
+    const hasVideo = remoteStream.getVideoTracks().length > 0;
+    onRemoteStream(remoteStream, hasVideo);
   };
 
   pcA.onicecandidate = (ev) => {
@@ -257,7 +317,9 @@ export async function createSoloLoopback(
           const echo: GhostChannelMessage = {
             type: "chat",
             id: crypto.randomUUID(),
-            text: `[Loopback Echo] ${parsed.text}`,
+            senderId: "loopback-peer",
+            senderName: "Loopback Echo",
+            text: parsed.text,
             ts: Date.now(),
           };
           dcB.send(JSON.stringify(echo));
@@ -268,13 +330,70 @@ export async function createSoloLoopback(
     };
   };
 
-  const offer = await pcA.createOffer();
-  await pcA.setLocalDescription(offer);
-  await pcB.setRemoteDescription(offer);
+  const renegotiate = async () => {
+    if (pcA.signalingState === "closed" || pcB.signalingState === "closed") return;
+    const offer = await pcA.createOffer();
+    await pcA.setLocalDescription(offer);
+    await pcB.setRemoteDescription(offer);
+    const answer = await pcB.createAnswer();
+    await pcB.setLocalDescription(answer);
+    await pcA.setRemoteDescription(answer);
+  };
 
-  const answer = await pcB.createAnswer();
-  await pcB.setLocalDescription(answer);
-  await pcA.setRemoteDescription(answer);
+  await renegotiate();
+
+  const attachMedia = async (stream: MediaStream) => {
+    let needsRenegotiate = false;
+    const videoTrack = stream.getVideoTracks()[0] ?? null;
+    const audioTrack = stream.getAudioTracks()[0] ?? null;
+
+    if (videoSender) {
+      await videoSender.replaceTrack(videoTrack);
+    } else if (videoTrack) {
+      videoSender = pcA.addTrack(videoTrack, stream);
+      needsRenegotiate = true;
+    }
+
+    if (audioSender) {
+      await audioSender.replaceTrack(audioTrack);
+    } else if (audioTrack) {
+      audioSender = pcA.addTrack(audioTrack, stream);
+      needsRenegotiate = true;
+    }
+
+    if (needsRenegotiate) {
+      await renegotiate();
+    }
+  };
+
+  const detachMedia = async () => {
+    let needsRenegotiate = false;
+    if (videoSender) {
+      pcA.removeTrack(videoSender);
+      videoSender = null;
+      needsRenegotiate = true;
+    }
+    if (audioSender) {
+      pcA.removeTrack(audioSender);
+      audioSender = null;
+      needsRenegotiate = true;
+    }
+    remoteStream.getTracks().forEach((t) => t.stop());
+    remoteStream = new MediaStream();
+    if (needsRenegotiate) {
+      await renegotiate();
+    }
+    onRemoteStream(remoteStream, false);
+  };
+
+  const replaceVideoTrack = async (track: MediaStreamTrack | null) => {
+    if (videoSender) {
+      await videoSender.replaceTrack(track);
+    } else if (track) {
+      videoSender = pcA.addTrack(track, new MediaStream([track]));
+      await renegotiate();
+    }
+  };
 
   const close = () => {
     dcA.onopen = null;
@@ -307,5 +426,14 @@ export async function createSoloLoopback(
     remoteStream.getTracks().forEach((t) => t.stop());
   };
 
-  return { pcA, pcB, dcA, videoSender, remoteStream, close };
+  return {
+    pcA,
+    pcB,
+    dcA,
+    remoteStream,
+    attachMedia,
+    detachMedia,
+    replaceVideoTrack,
+    close,
+  };
 }

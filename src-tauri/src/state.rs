@@ -6,6 +6,9 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct CallStatusInput {
     pub mode: String,
     pub peer_connected: bool,
+    pub peer_count: usize,
+    pub call_mode: String,
+    pub room_name: String,
     pub transport: String,
     pub call_duration_secs: u64,
     pub invite_code_active: bool,
@@ -15,6 +18,9 @@ pub struct CallStatusInput {
 pub struct CallStatusSnapshot {
     pub mode: String,
     pub peer_connected: bool,
+    pub peer_count: usize,
+    pub call_mode: String,
+    pub room_name: String,
     pub transport: String,
     pub call_duration_secs: u64,
     pub invite_code_active: bool,
@@ -27,6 +33,9 @@ impl Default for CallStatusSnapshot {
         Self {
             mode: "idle".to_string(),
             peer_connected: false,
+            peer_count: 0,
+            call_mode: "chat".to_string(),
+            room_name: String::new(),
             transport: "none".to_string(),
             call_duration_secs: 0,
             invite_code_active: false,
@@ -79,6 +88,9 @@ impl AppState {
         let mut status = self.call_status.lock().unwrap();
         status.mode = input.mode;
         status.peer_connected = input.peer_connected;
+        status.peer_count = input.peer_count;
+        status.call_mode = input.call_mode;
+        status.room_name = input.room_name;
         status.transport = input.transport;
         status.call_duration_secs = input.call_duration_secs;
         status.invite_code_active = input.invite_code_active;
@@ -93,7 +105,9 @@ impl AppState {
         status.invite_code_active = active;
         status.expires_in_secs = expires_in_secs;
         if active {
-            status.mode = "hosting".to_string();
+            if !status.peer_connected {
+                status.mode = "hosting".to_string();
+            }
             if let Some(c) = code {
                 status.invite_code = Zeroizing::new(c.to_string());
             }
@@ -110,6 +124,9 @@ impl AppState {
         serde_json::json!({
             "mode": s.mode,
             "peer_connected": s.peer_connected,
+            "peer_count": s.peer_count,
+            "call_mode": s.call_mode,
+            "room_name": s.room_name,
             "transport": s.transport,
             "call_duration_secs": s.call_duration_secs,
             "invite_code_active": s.invite_code_active,
@@ -176,6 +193,7 @@ impl AppState {
         {
             let mut status = self.call_status.lock().unwrap();
             status.invite_code.zeroize();
+            status.room_name.zeroize();
             *status = CallStatusSnapshot::default();
         }
 

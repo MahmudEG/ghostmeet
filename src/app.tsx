@@ -2,21 +2,59 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  ArrowLeft,
+  ArrowRight,
+  Captions,
+  Check,
+  ChevronDown,
+  Copy,
+  Cpu,
+  Download,
+  Flame,
+  Ghost,
+  KeyRound,
+  MessageSquarePlus,
+  Mic,
+  MicOff,
+  MonitorUp,
+  Phone,
+  PhoneIncoming,
+  PhoneOff,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  User,
+  UserPlus,
+  Users,
+  Video,
+  VideoOff,
+  Wifi,
+  X,
+} from "lucide-react";
+import { VideoTile } from "./components/VideoTile";
+import {
+  CallMode,
   ChatMessage,
   GhostChannelMessage,
   ICE_SERVERS,
+  InviteOptions,
   LoopbackSession,
+  PeerSummary,
   TranscriptItem,
   createSoloLoopback,
   decodeSdpToken,
   encodeSdpToken,
+  getAudioOnlyStream,
   getLocalMediaStream,
   waitForIceGathering,
 } from "./webrtc";
 
-type ViewMode = "home" | "hosting" | "expired" | "joining" | "in-call";
+type ViewMode = "home" | "joining" | "chat";
 type TransportMode = "none" | "dht" | "lan" | "loopback" | "manual";
-type DrawerTab = "chat" | "notes";
+type InviteTab = "code" | "lan" | "manual";
 
 interface SignalPayload {
   code: string;
@@ -55,6 +93,31 @@ interface McpServerInfo {
   sse_endpoint: string;
 }
 
+interface PeerLink {
+  id: string;
+  peerId: string | null;
+  name: string;
+  pc: RTCPeerConnection;
+  dc: RTCDataChannel | null;
+  remoteStream: MediaStream;
+  videoSender: RTCRtpSender | null;
+  audioSender: RTCRtpSender | null;
+  callMode: CallMode;
+  hasVideo: boolean;
+  makingOffer: boolean;
+  polite: boolean;
+  transport: TransportMode;
+  pendingIce: RTCIceCandidateInit[];
+  ws: WebSocket | null;
+}
+
+interface PendingInvite {
+  link: PeerLink;
+  code: string;
+  ttlSecs: number;
+  options: InviteOptions;
+}
+
 interface SpeechRecognitionResultAlternativeLike {
   transcript: string;
 }
@@ -80,8 +143,13 @@ interface SpeechRecognitionLike {
   stop: () => void;
 }
 
-const INVITE_TTL = 60;
-const RING_RADIUS = 38;
+const DEFAULT_INVITE_OPTIONS: InviteOptions = {
+  ttlSecs: 60,
+  entryMode: "chat",
+  allowPeerInvite: true,
+};
+
+const RING_RADIUS = 36;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 function formatTimer(totalSeconds: number): string {
@@ -114,23 +182,51 @@ function generateBrowserFallbackCode(): string {
 }
 
 export default function App() {
+  const localPeerIdRef = useRef<string>(crypto.randomUUID());
+  const [displayName, setDisplayName] = useState(
+    () => `Ghost-${Math.floor(1000 + Math.random() * 9000)}`
+  );
+
   const [view, setView] = useState<ViewMode>("home");
   const [transport, setTransport] = useState<TransportMode>("none");
   const [burnNotice, setBurnNotice] = useState<string | null>(null);
 
-  // Host & Guest signaling state (RAM-only)
+  // Room & Group state (RAM-only)
+  const [roomName, setRoomName] = useState("Ephemeral Chat");
+  const [isGroup, setIsGroup] = useState(false);
+  const [isHost, setIsHost] = useState(true);
+  const [allowPeerInvite, setAllowPeerInvite] = useState(true);
+  const [showGroupSetup, setShowGroupSetup] = useState(false);
+  const [groupNameInput, setGroupNameInput] = useState("");
+  const [peerSummaries, setPeerSummaries] = useState<PeerSummary[]>([]);
+
+  // Invite modal + options state (RAM-only)
+  const [showInviteModal, setShowInviteModal] = useState(false);
+  const [inviteTab, setInviteTab] = useState<InviteTab>("code");
+  const [inviteOptions, setInviteOptions] = useState<InviteOptions>(DEFAULT_INVITE_OPTIONS);
   const [inviteCode, setInviteCode] = useState("");
-  const [secondsLeft, setSecondsLeft] = useState(INVITE_TTL);
+  const [secondsLeft, setSecondsLeft] = useState(60);
+  const [inviteTotalSecs, setInviteTotalSecs] = useState(60);
+  const [inviteExpired, setInviteExpired] = useState(false);
+  const [inviteStatus, setInviteStatus] = useState("Ready");
   const [copiedCode, setCopiedCode] = useState(false);
+
+  // Join screen state (RAM-only)
   const [guestCodeInput, setGuestCodeInput] = useState("");
-  const [p2pStatus, setP2pStatus] = useState("Ready");
+  const [joinStatus, setJoinStatus] = useState("Ready");
   const [isBusy, setIsBusy] = useState(false);
+
+  // Manual SDP fallback state (RAM-only)
+  const [showManualFallback, setShowManualFallback] = useState(false);
+  const [manualOfferToken, setManualOfferToken] = useState("");
+  const [manualAnswerToken, setManualAnswerToken] = useState("");
+  const [copiedManual, setCopiedManual] = useState(false);
 
   // Offline LAN discovery state (RAM-only)
   const [localLanInfo, setLocalLanInfo] = useState<LocalPeerInfo | null>(null);
   const [lanPeers, setLanPeers] = useState<LanPeer[]>([]);
 
-  // MCP Info popover state
+  // MCP Info modal state
   const [mcpInfo, setMcpInfo] = useState<McpServerInfo>({
     running: false,
     port: 43110,
@@ -140,25 +236,23 @@ export default function App() {
   const [showMcpModal, setShowMcpModal] = useState(false);
   const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
 
-  // Manual SDP fallback state (RAM-only)
-  const [showManualFallback, setShowManualFallback] = useState(false);
-  const [manualOfferToken, setManualOfferToken] = useState("");
-  const [manualAnswerToken, setManualAnswerToken] = useState("");
-  const [copiedManual, setCopiedManual] = useState(false);
-
-  // In-call state (RAM-only)
+  // Chat & On-Demand Call state (RAM-only)
+  const [callMode, setCallMode] = useState<CallMode>("chat");
   const [callSeconds, setCallSeconds] = useState(0);
+  const [localStreamState, setLocalStreamState] = useState<MediaStream | null>(null);
   const [isMicMuted, setIsMicMuted] = useState(false);
-  const [isCamOff, setIsCamOff] = useState(false);
+  const [isCamOff, setIsCamOff] = useState(true);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
-  const [isDrawerOpen, setIsDrawerOpen] = useState(true);
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>("chat");
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [incomingCallAlert, setIncomingCallAlert] = useState<{
+    fromName: string;
+    mode: CallMode;
+  } | null>(null);
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState("");
-  const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
 
-  // Captions & Local Ollama AI Notes state (RAM-only)
+  // AI Notes Drawer + Ollama state (RAM-only)
+  const [showNotesDrawer, setShowNotesDrawer] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(false);
   const [captionStatus, setCaptionStatus] = useState("Captions off");
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
@@ -168,77 +262,198 @@ export default function App() {
   const [aiSummary, setAiSummary] = useState("");
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
 
-  // Ephemeral media, WebRTC, LAN WS, Loopback, and RAM tracking refs
-  const localVideoRef = useRef<HTMLVideoElement>(null);
-  const remoteVideoRef = useRef<HTMLVideoElement>(null);
-  const peerRef = useRef<RTCPeerConnection | null>(null);
-  const dataChannelRef = useRef<RTCDataChannel | null>(null);
+  // Refs for fresh async access
+  const peersRef = useRef<Map<string, PeerLink>>(new Map());
+  const pendingInviteRef = useRef<PendingInvite | null>(null);
+  const joiningLinkRef = useRef<PeerLink | null>(null);
   const loopbackRef = useRef<LoopbackSession | null>(null);
-  const outgoingWsRef = useRef<WebSocket | null>(null);
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const localStreamRef = useRef<MediaStream | null>(null);
-  const remoteStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
-  const videoSenderRef = useRef<RTCRtpSender | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   const objectUrlsRef = useRef<string[]>([]);
   const messagesRef = useRef<ChatMessage[]>([]);
   const transcriptRef = useRef<TranscriptItem[]>([]);
+
   const viewRef = useRef<ViewMode>("home");
   const transportRef = useRef<TransportMode>("none");
+  const displayNameRef = useRef(displayName);
+  const roomNameRef = useRef(roomName);
+  const isGroupRef = useRef(isGroup);
+  const isHostRef = useRef(isHost);
+  const allowPeerInviteRef = useRef(allowPeerInvite);
+  const callModeRef = useRef<CallMode>("chat");
   const inviteCodeRef = useRef("");
-  const hasConnectedRef = useRef(false);
+  const inviteOptionsRef = useRef<InviteOptions>(DEFAULT_INVITE_OPTIONS);
   const isBurningRef = useRef(false);
-  const isDrawerOpenRef = useRef(true);
-  const drawerTabRef = useRef<DrawerTab>("chat");
   const captionsOnRef = useRef(false);
 
   const countdownTimerRef = useRef<number | null>(null);
   const callTimerRef = useRef<number | null>(null);
+  const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     viewRef.current = view;
   }, [view]);
-
   useEffect(() => {
     transportRef.current = transport;
   }, [transport]);
-
+  useEffect(() => {
+    displayNameRef.current = displayName.trim() || "Ghost";
+  }, [displayName]);
+  useEffect(() => {
+    roomNameRef.current = roomName;
+  }, [roomName]);
+  useEffect(() => {
+    isGroupRef.current = isGroup;
+  }, [isGroup]);
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
+  useEffect(() => {
+    allowPeerInviteRef.current = allowPeerInvite;
+  }, [allowPeerInvite]);
+  useEffect(() => {
+    callModeRef.current = callMode;
+  }, [callMode]);
   useEffect(() => {
     inviteCodeRef.current = inviteCode;
   }, [inviteCode]);
+  useEffect(() => {
+    inviteOptionsRef.current = inviteOptions;
+  }, [inviteOptions]);
 
   useEffect(() => {
-    isDrawerOpenRef.current = isDrawerOpen;
-    drawerTabRef.current = drawerTab;
-    if (isDrawerOpen && drawerTab === "chat") {
-      setUnreadCount(0);
-    }
-  }, [isDrawerOpen, drawerTab]);
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length]);
+
+  // Close open modals with Escape for accessible keyboard navigation
+  useEffect(() => {
+    if (!showMcpModal && !showInviteModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setShowMcpModal(false);
+        setShowInviteModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showMcpModal, showInviteModal]);
+
+  const appendChatMessage = useCallback(
+    (
+      sender: ChatMessage["sender"],
+      senderName: string,
+      text: string,
+      id: string = crypto.randomUUID(),
+      ts: number = Date.now()
+    ) => {
+      const entry: ChatMessage = { id, sender, senderName, text, ts };
+      messagesRef.current.push(entry);
+      setMessages([...messagesRef.current]);
+    },
+    []
+  );
 
   const syncBackendCallStatus = useCallback(
     (
-      mode: string,
-      peerConnected: boolean,
-      activeTransport: TransportMode,
-      durationSecs: number,
-      inviteActive: boolean,
-      expiresIn: number
+      overrideMode?: string,
+      overrideDuration?: number,
+      overrideInviteActive?: boolean,
+      overrideExpires?: number
     ) => {
+      const activePeersCount =
+        transportRef.current === "loopback" ? 1 : peersRef.current.size;
+      const connected = activePeersCount > 0;
+      const modeLabel =
+        overrideMode ??
+        (viewRef.current === "chat"
+          ? transportRef.current === "loopback"
+            ? "loopback"
+            : callModeRef.current === "chat"
+              ? "chat"
+              : "in-call"
+          : viewRef.current);
+
       invoke("sync_call_status", {
         status: {
-          mode,
-          peer_connected: peerConnected,
-          transport: activeTransport,
-          call_duration_secs: durationSecs,
-          invite_code_active: inviteActive,
-          expires_in_secs: expiresIn,
+          mode: modeLabel,
+          peer_connected: connected,
+          peer_count: activePeersCount,
+          call_mode: callModeRef.current,
+          room_name: roomNameRef.current,
+          transport: transportRef.current,
+          call_duration_secs: overrideDuration ?? 0,
+          invite_code_active: overrideInviteActive ?? Boolean(pendingInviteRef.current),
+          expires_in_secs: overrideExpires ?? 0,
         },
       }).catch(() => {});
     },
     []
+  );
+
+  const syncPeerSummaries = useCallback(() => {
+    const list: PeerSummary[] = [];
+    if (transportRef.current === "loopback" && loopbackRef.current) {
+      const rem = loopbackRef.current.remoteStream;
+      const hasVideo = rem.getVideoTracks().some((t) => t.readyState === "live" && t.enabled);
+      list.push({
+        peerId: "loopback-peer",
+        name: "Loopback Echo",
+        callMode: hasVideo ? "video" : callModeRef.current,
+        hasVideo,
+        remoteStream: rem,
+      });
+    } else {
+      peersRef.current.forEach((link) => {
+        list.push({
+          peerId: link.peerId ?? link.id,
+          name: link.name,
+          callMode: link.callMode,
+          hasVideo: link.hasVideo,
+          remoteStream: link.remoteStream,
+        });
+      });
+    }
+    setPeerSummaries(list);
+  }, []);
+
+  const findLinkByPeerId = useCallback((peerId: string): PeerLink | undefined => {
+    for (const link of peersRef.current.values()) {
+      if (link.peerId === peerId || link.id === peerId) {
+        return link;
+      }
+    }
+    return undefined;
+  }, []);
+
+  const sendToLink = useCallback((link: PeerLink, msg: GhostChannelMessage) => {
+    if (link.dc && link.dc.readyState === "open") {
+      try {
+        link.dc.send(JSON.stringify(msg));
+      } catch {
+        // Ignore send failure on closing socket
+      }
+    }
+  }, []);
+
+  const broadcastToAllPeers = useCallback(
+    (msg: GhostChannelMessage) => {
+      if (transportRef.current === "loopback" && loopbackRef.current) {
+        if (loopbackRef.current.dcA.readyState === "open") {
+          try {
+            loopbackRef.current.dcA.send(JSON.stringify(msg));
+          } catch {
+            // Ignore
+          }
+        }
+        return;
+      }
+      peersRef.current.forEach((link) => sendToLink(link, msg));
+    },
+    [sendToLink]
   );
 
   const stopSpeechRecognition = useCallback(() => {
@@ -251,97 +466,86 @@ export default function App() {
       try {
         recognitionRef.current.stop();
       } catch {
-        // Ignore already stopped
+        // Ignore
       }
       recognitionRef.current = null;
     }
     setCaptionStatus("Captions off");
   }, []);
 
-  const stopTimers = useCallback(() => {
+  const stopCountdownTimer = useCallback(() => {
     if (countdownTimerRef.current !== null) {
       window.clearInterval(countdownTimerRef.current);
       countdownTimerRef.current = null;
     }
+  }, []);
+
+  const stopCallTimer = useCallback(() => {
     if (callTimerRef.current !== null) {
       window.clearInterval(callTimerRef.current);
       callTimerRef.current = null;
     }
   }, []);
 
-  const stopAllMediaAndPeer = useCallback(() => {
-    stopSpeechRecognition();
-
-    if (outgoingWsRef.current) {
-      try {
-        outgoingWsRef.current.close();
-      } catch {
-        // Ignore
-      }
-      outgoingWsRef.current = null;
-    }
-    pendingIceRef.current = [];
-
-    if (loopbackRef.current) {
-      loopbackRef.current.close();
-      loopbackRef.current = null;
-    }
-
-    if (dataChannelRef.current) {
-      const dc = dataChannelRef.current;
-      dc.onopen = null;
-      dc.onmessage = null;
-      dc.onclose = null;
-      dc.onerror = null;
-      try {
-        dc.close();
-      } catch {
-        // Ignore
-      }
-      dataChannelRef.current = null;
-    }
-
-    if (peerRef.current) {
-      const pc = peerRef.current;
-      pc.onconnectionstatechange = null;
-      pc.oniceconnectionstatechange = null;
-      pc.ondatachannel = null;
-      pc.ontrack = null;
-      pc.onicecandidate = null;
-      try {
-        pc.close();
-      } catch {
-        // Ignore
-      }
-      peerRef.current = null;
-    }
-
-    videoSenderRef.current = null;
-
+  const stopLocalMediaStreams = useCallback(() => {
     if (screenStreamRef.current) {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     }
-
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
+    setLocalStreamState(null);
+    setIsScreenSharing(false);
+    setIsMicMuted(false);
+    setIsCamOff(true);
+  }, []);
 
-    if (remoteStreamRef.current) {
-      remoteStreamRef.current.getTracks().forEach((t) => t.stop());
-      remoteStreamRef.current = null;
+  const closePeerLink = useCallback((link: PeerLink) => {
+    if (link.ws) {
+      try {
+        link.ws.close();
+      } catch {
+        // Ignore
+      }
+      link.ws = null;
     }
+    if (link.dc) {
+      link.dc.onopen = null;
+      link.dc.onmessage = null;
+      link.dc.onclose = null;
+      link.dc.onerror = null;
+      try {
+        link.dc.close();
+      } catch {
+        // Ignore
+      }
+      link.dc = null;
+    }
+    link.pc.onconnectionstatechange = null;
+    link.pc.onnegotiationneeded = null;
+    link.pc.ondatachannel = null;
+    link.pc.ontrack = null;
+    link.pc.onicecandidate = null;
+    try {
+      link.pc.close();
+    } catch {
+      // Ignore
+    }
+    link.remoteStream.getTracks().forEach((t) => t.stop());
+  }, []);
 
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = null;
+  const teardownPendingInvite = useCallback(() => {
+    stopCountdownTimer();
+    if (pendingInviteRef.current) {
+      closePeerLink(pendingInviteRef.current.link);
+      pendingInviteRef.current = null;
     }
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = null;
-    }
-  }, [stopSpeechRecognition]);
+    invoke("lock_and_close_discovery").catch(() => {});
+  }, [closePeerLink, stopCountdownTimer]);
 
-  const addTranscriptLine = useCallback((speaker: "You" | "Peer", text: string, ts = Date.now()) => {
+  const addTranscriptLine = useCallback((speaker: string, text: string, ts = Date.now()) => {
     const clean = text.trim();
     if (!clean) return;
     const item: TranscriptItem = {
@@ -355,46 +559,70 @@ export default function App() {
     invoke("append_transcript_line", { speaker, text: clean, ts }).catch(() => {});
   }, []);
 
-  /**
-   * Instant Burn on Disconnect:
-   * Zeroizes chat messages, transcripts, AI summary, and invite codes in RAM, closes
-   * WebRTC/loopback/WS sessions, stops media tracks, revokes Object URLs, and resets UI.
-   */
   const burnAndReset = useCallback(
-    (notifyPeer: boolean, notice?: string) => {
+    (notifyPeers: boolean, notice?: string) => {
       if (isBurningRef.current) return;
       isBurningRef.current = true;
 
       try {
-        if (notifyPeer && dataChannelRef.current?.readyState === "open") {
-          try {
-            const payload: GhostChannelMessage = { type: "burn" };
-            dataChannelRef.current.send(JSON.stringify(payload));
-          } catch {
-            // Peer already closed
-          }
+        if (notifyPeers) {
+          broadcastToAllPeers({
+            type: "burn",
+            from: localPeerIdRef.current,
+            fromName: displayNameRef.current,
+          });
         }
 
-        stopTimers();
-        stopAllMediaAndPeer();
+        stopSpeechRecognition();
+        stopCountdownTimer();
+        stopCallTimer();
+
+        if (pendingInviteRef.current) {
+          closePeerLink(pendingInviteRef.current.link);
+          pendingInviteRef.current = null;
+        }
+        if (joiningLinkRef.current) {
+          closePeerLink(joiningLinkRef.current);
+          joiningLinkRef.current = null;
+        }
+        if (loopbackRef.current) {
+          loopbackRef.current.close();
+          loopbackRef.current = null;
+        }
+
+        peersRef.current.forEach((link) => closePeerLink(link));
+        peersRef.current.clear();
+
+        stopLocalMediaStreams();
 
         while (objectUrlsRef.current.length > 0) {
           const url = objectUrlsRef.current.pop();
           if (url) URL.revokeObjectURL(url);
         }
 
-        messagesRef.current.fill({ id: "", sender: "me", text: "", ts: 0 });
+        messagesRef.current.fill({
+          id: "",
+          sender: "system",
+          senderName: "",
+          text: "",
+          ts: 0,
+        });
         messagesRef.current.length = 0;
-        transcriptRef.current.fill({ id: "", speaker: "You", text: "", ts: 0 });
+        transcriptRef.current.fill({ id: "", speaker: "", text: "", ts: 0 });
         transcriptRef.current.length = 0;
 
         setMessages([]);
         setTranscript([]);
+        setPeerSummaries([]);
         setAiSummary("");
         setAiError(null);
+        setSavedNotice(false);
         setNoteInput("");
         setChatInput("");
-        setUnreadCount(0);
+        setShowNotesDrawer(false);
+        setShowInviteModal(false);
+        setShowGroupSetup(false);
+        setGroupNameInput("");
         setInviteCode("");
         setGuestCodeInput("");
         setManualOfferToken("");
@@ -402,16 +630,19 @@ export default function App() {
         setCopiedCode(false);
         setCopiedManual(false);
         setShowManualFallback(false);
-        setSecondsLeft(INVITE_TTL);
+        setInviteExpired(false);
+        setSecondsLeft(60);
+        setCallMode("chat");
         setCallSeconds(0);
-        setIsMicMuted(false);
-        setIsCamOff(false);
-        setIsScreenSharing(false);
-        setHasRemoteVideo(false);
+        setIncomingCallAlert(null);
         setIsBusy(false);
         setTransport("none");
-        setP2pStatus("Ready");
-        hasConnectedRef.current = false;
+        setRoomName("Ephemeral Chat");
+        setIsGroup(false);
+        setIsHost(true);
+        setAllowPeerInvite(true);
+        setJoinStatus("Ready");
+        setInviteStatus("Ready");
 
         invoke("wipe_all_state").catch(() => {});
 
@@ -421,71 +652,110 @@ export default function App() {
         isBurningRef.current = false;
       }
     },
-    [stopAllMediaAndPeer, stopTimers]
+    [
+      broadcastToAllPeers,
+      closePeerLink,
+      stopCallTimer,
+      stopCountdownTimer,
+      stopLocalMediaStreams,
+      stopSpeechRecognition,
+    ]
   );
 
-  const expireHostSession = useCallback(() => {
-    if (viewRef.current !== "hosting") return;
-    stopTimers();
-    stopAllMediaAndPeer();
-    invoke("wipe_all_state").catch(() => {});
-    setInviteCode("");
-    setManualOfferToken("");
-    setManualAnswerToken("");
-    setShowManualFallback(false);
-    setSecondsLeft(0);
-    setIsBusy(false);
-    setTransport("none");
-    setP2pStatus("Code expired. Ephemeral P2P listener destroyed.");
-    setView("expired");
-  }, [stopAllMediaAndPeer, stopTimers]);
+  const startOrSwitchCall = useCallback(
+    async (targetMode: "audio" | "video") => {
+      setIncomingCallAlert(null);
+      stopLocalMediaStreams();
 
-  const enterInCall = useCallback(
-    (activeTransport: TransportMode) => {
-      if (hasConnectedRef.current && viewRef.current === "in-call") return;
-      hasConnectedRef.current = true;
+      const stream =
+        targetMode === "video" ? await getLocalMediaStream() : await getAudioOnlyStream();
 
-      if (countdownTimerRef.current !== null) {
-        window.clearInterval(countdownTimerRef.current);
-        countdownTimerRef.current = null;
-      }
+      localStreamRef.current = stream;
+      setLocalStreamState(stream);
 
-      if (activeTransport !== "loopback") {
-        invoke("lock_and_close_discovery").catch(() => {});
-      }
-
-      setTransport(activeTransport);
-      setIsBusy(false);
-      setView("in-call");
-      setCallSeconds(0);
-
-      syncBackendCallStatus(
-        activeTransport === "loopback" ? "loopback" : "in-call",
-        true,
-        activeTransport,
-        0,
-        false,
-        0
-      );
+      const hasCamTrack = stream.getVideoTracks().length > 0;
+      const hasMicTrack = stream.getAudioTracks().length > 0;
+      setIsCamOff(!hasCamTrack);
+      setIsMicMuted(!hasMicTrack);
+      setCallMode(targetMode);
+      callModeRef.current = targetMode;
 
       if (callTimerRef.current === null) {
+        setCallSeconds(0);
         callTimerRef.current = window.setInterval(() => {
           setCallSeconds((prev) => {
             const next = prev + 1;
-            syncBackendCallStatus(
-              activeTransport === "loopback" ? "loopback" : "in-call",
-              true,
-              activeTransport,
-              next,
-              false,
-              0
-            );
+            syncBackendCallStatus(undefined, next);
             return next;
           });
         }, 1000);
       }
 
-      // Probe local Ollama models for the AI Notes drawer
+      if (transportRef.current === "loopback" && loopbackRef.current) {
+        await loopbackRef.current.attachMedia(stream);
+        syncPeerSummaries();
+        appendChatMessage(
+          "system",
+          "GhostMeet",
+          `Started ${targetMode === "video" ? "Video" : "Voice"} Call (Solo Loopback).`
+        );
+      } else {
+        const videoTrack = stream.getVideoTracks()[0] ?? null;
+        const audioTrack = stream.getAudioTracks()[0] ?? null;
+
+        for (const link of peersRef.current.values()) {
+          let needsManualRenegotiate = false;
+
+          if (link.videoSender) {
+            await link.videoSender.replaceTrack(videoTrack).catch(() => {});
+          } else if (videoTrack) {
+            link.videoSender = link.pc.addTrack(videoTrack, stream);
+            needsManualRenegotiate = true;
+          }
+
+          if (link.audioSender) {
+            await link.audioSender.replaceTrack(audioTrack).catch(() => {});
+          } else if (audioTrack) {
+            link.audioSender = link.pc.addTrack(audioTrack, stream);
+            needsManualRenegotiate = true;
+          }
+
+          if (needsManualRenegotiate && link.dc?.readyState === "open" && !link.makingOffer) {
+            try {
+              link.makingOffer = true;
+              const offer = await link.pc.createOffer();
+              await link.pc.setLocalDescription(offer);
+              sendToLink(link, {
+                type: "renegotiate",
+                from: localPeerIdRef.current,
+                sdp: offer,
+              });
+            } catch {
+              // Handled on subsequent negotiation
+            } finally {
+              link.makingOffer = false;
+            }
+          }
+        }
+
+        broadcastToAllPeers({
+          type: "call-state",
+          peerId: localPeerIdRef.current,
+          name: displayNameRef.current,
+          mode: targetMode,
+        });
+        appendChatMessage(
+          "system",
+          "GhostMeet",
+          `You joined ${targetMode === "video" ? "Video" : "Voice"} Call.`
+        );
+      }
+
+      syncBackendCallStatus(
+        transportRef.current === "loopback" ? "loopback" : "in-call",
+        0
+      );
+
       invoke<string[]>("list_ollama_models")
         .then((models) => {
           if (models.length > 0) {
@@ -497,167 +767,465 @@ export default function App() {
         })
         .catch(() => {});
     },
-    [selectedModel, syncBackendCallStatus]
+    [
+      appendChatMessage,
+      broadcastToAllPeers,
+      selectedModel,
+      sendToLink,
+      stopLocalMediaStreams,
+      syncBackendCallStatus,
+      syncPeerSummaries,
+    ]
   );
 
-  const handleIncomingChannelMessage = useCallback(
-    (parsed: GhostChannelMessage) => {
-      if (parsed.type === "burn") {
-        burnAndReset(
-          false,
-          "Peer ended the session. All ephemeral messages, transcripts, and keys wiped from RAM."
-        );
-        return;
-      }
-      if (parsed.type === "chat" && parsed.text) {
-        const incoming: ChatMessage = {
-          id: parsed.id,
-          sender: "peer",
-          text: parsed.text,
-          ts: parsed.ts,
-        };
-        messagesRef.current.push(incoming);
-        setMessages([...messagesRef.current]);
-        if (!isDrawerOpenRef.current || drawerTabRef.current !== "chat") {
-          setUnreadCount((c) => c + 1);
+  const leaveCallToTextOnly = useCallback(async () => {
+    stopSpeechRecognition();
+    stopCallTimer();
+    stopLocalMediaStreams();
+
+    setCallMode("chat");
+    callModeRef.current = "chat";
+    setCallSeconds(0);
+
+    if (transportRef.current === "loopback" && loopbackRef.current) {
+      await loopbackRef.current.detachMedia();
+      syncPeerSummaries();
+    } else {
+      for (const link of peersRef.current.values()) {
+        let removed = false;
+        if (link.videoSender) {
+          try {
+            link.pc.removeTrack(link.videoSender);
+            removed = true;
+          } catch {
+            // Ignore
+          }
+          link.videoSender = null;
         }
-        return;
+        if (link.audioSender) {
+          try {
+            link.pc.removeTrack(link.audioSender);
+            removed = true;
+          } catch {
+            // Ignore
+          }
+          link.audioSender = null;
+        }
+
+        if (removed && link.dc?.readyState === "open" && !link.makingOffer) {
+          try {
+            link.makingOffer = true;
+            const offer = await link.pc.createOffer();
+            await link.pc.setLocalDescription(offer);
+            sendToLink(link, {
+              type: "renegotiate",
+              from: localPeerIdRef.current,
+              sdp: offer,
+            });
+          } catch {
+            // Ignore
+          } finally {
+            link.makingOffer = false;
+          }
+        }
       }
-      if (parsed.type === "caption" && parsed.text) {
-        addTranscriptLine("Peer", parsed.text, parsed.ts);
+
+      broadcastToAllPeers({
+        type: "call-state",
+        peerId: localPeerIdRef.current,
+        name: displayNameRef.current,
+        mode: "chat",
+      });
+    }
+
+    appendChatMessage("system", "GhostMeet", "Call ended — returned to text chat.");
+    syncBackendCallStatus(undefined, 0);
+  }, [
+    appendChatMessage,
+    broadcastToAllPeers,
+    sendToLink,
+    stopCallTimer,
+    stopLocalMediaStreams,
+    stopSpeechRecognition,
+    syncBackendCallStatus,
+    syncPeerSummaries,
+  ]);
+
+  const handleChannelMessageRef = useRef<
+    (link: PeerLink, msg: GhostChannelMessage) => void
+  >(() => {});
+
+  const createChatPeerLink = useCallback(
+    (
+      name: string,
+      polite: boolean,
+      linkTransport: TransportMode,
+      existingPeerId?: string
+    ): PeerLink => {
+      const pc = new RTCPeerConnection(ICE_SERVERS);
+      const remoteStream = new MediaStream();
+      const id = existingPeerId ?? `peer-${crypto.randomUUID()}`;
+
+      const link: PeerLink = {
+        id,
+        peerId: existingPeerId ?? null,
+        name,
+        pc,
+        dc: null,
+        remoteStream,
+        videoSender: null,
+        audioSender: null,
+        callMode: "chat",
+        hasVideo: false,
+        makingOffer: false,
+        polite,
+        transport: linkTransport,
+        pendingIce: [],
+        ws: null,
+      };
+
+      if (callModeRef.current !== "chat" && localStreamRef.current) {
+        const vTrack = localStreamRef.current.getVideoTracks()[0];
+        const aTrack = localStreamRef.current.getAudioTracks()[0];
+        if (vTrack) link.videoSender = pc.addTrack(vTrack, localStreamRef.current);
+        if (aTrack) link.audioSender = pc.addTrack(aTrack, localStreamRef.current);
       }
+
+      pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          event.streams[0].getTracks().forEach((track) => {
+            if (!link.remoteStream.getTracks().some((t) => t.id === track.id)) {
+              link.remoteStream.addTrack(track);
+            }
+          });
+        } else if (!link.remoteStream.getTracks().some((t) => t.id === event.track.id)) {
+          link.remoteStream.addTrack(event.track);
+        }
+
+        const refreshTrackState = () => {
+          link.hasVideo = link.remoteStream
+            .getVideoTracks()
+            .some((t) => t.readyState === "live" && t.enabled);
+          syncPeerSummaries();
+        };
+
+        event.track.onended = refreshTrackState;
+        event.track.onmute = refreshTrackState;
+        event.track.onunmute = refreshTrackState;
+        refreshTrackState();
+      };
+
+      pc.onconnectionstatechange = () => {
+        const state = pc.connectionState;
+        if (state === "failed" || state === "closed" || state === "disconnected") {
+          const wasConnected = peersRef.current.has(link.id);
+          if (!wasConnected) return;
+
+          peersRef.current.delete(link.id);
+          closePeerLink(link);
+          syncPeerSummaries();
+
+          if (!isGroupRef.current && peersRef.current.size === 0 && !pendingInviteRef.current) {
+            burnAndReset(false, `${link.name} disconnected. Chat & keys wiped from RAM.`);
+          } else {
+            appendChatMessage("system", "GhostMeet", `${link.name} left the chat.`);
+            syncBackendCallStatus();
+          }
+        }
+      };
+
+      return link;
     },
-    [addTranscriptLine, burnAndReset]
+    [appendChatMessage, burnAndReset, closePeerLink, syncBackendCallStatus, syncPeerSummaries]
   );
 
-  const attachDataChannel = useCallback(
-    (dc: RTCDataChannel, activeTransport: TransportMode) => {
-      dataChannelRef.current = dc;
+  const attachDataChannelToLink = useCallback(
+    (link: PeerLink, dc: RTCDataChannel) => {
+      link.dc = dc;
 
       dc.onopen = () => {
-        enterInCall(activeTransport);
+        if (!peersRef.current.has(link.id)) {
+          peersRef.current.set(link.id, link);
+        }
+
+        if (pendingInviteRef.current?.link.id === link.id) {
+          const opts = pendingInviteRef.current.options;
+          pendingInviteRef.current = null;
+          stopCountdownTimer();
+          invoke("lock_and_close_discovery").catch(() => {});
+          setShowInviteModal(false);
+          setInviteStatus("Peer connected!");
+          setAllowPeerInvite(opts.allowPeerInvite);
+        }
+
+        if (joiningLinkRef.current?.id === link.id) {
+          joiningLinkRef.current = null;
+        }
+
+        setIsBusy(false);
+        setTransport(link.transport);
+        setView("chat");
+
+        sendToLink(link, {
+          type: "hello",
+          peerId: localPeerIdRef.current,
+          name: displayNameRef.current,
+          roomName: roomNameRef.current,
+          isGroup: isGroupRef.current,
+          callMode: callModeRef.current,
+          allowPeerInvite: allowPeerInviteRef.current,
+        });
+
+        const otherPeers: Array<{ peerId: string; name: string }> = [];
+        peersRef.current.forEach((existing) => {
+          if (existing.id !== link.id && existing.peerId && existing.dc?.readyState === "open") {
+            otherPeers.push({ peerId: existing.peerId, name: existing.name });
+          }
+        });
+        if (otherPeers.length > 0) {
+          sendToLink(link, { type: "peer-list", peers: otherPeers });
+        }
+
+        syncPeerSummaries();
+        syncBackendCallStatus();
       };
 
       dc.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as GhostChannelMessage;
-          handleIncomingChannelMessage(parsed);
+          handleChannelMessageRef.current(link, parsed);
         } catch {
-          // Ignore malformed frame
+          // Ignore malformed DataChannel frame
         }
       };
 
       dc.onclose = () => {
-        if (hasConnectedRef.current) {
-          burnAndReset(false, "P2P channel closed. RAM wiped cleanly.");
-        }
-      };
-    },
-    [burnAndReset, enterInCall, handleIncomingChannelMessage]
-  );
+        if (!peersRef.current.has(link.id)) return;
+        peersRef.current.delete(link.id);
+        closePeerLink(link);
+        syncPeerSummaries();
 
-  const setupPeerConnection = useCallback(
-    async (activeTransport: TransportMode) => {
-      stopAllMediaAndPeer();
-
-      const localStream = await getLocalMediaStream();
-      localStreamRef.current = localStream;
-
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      const remoteStream = new MediaStream();
-      remoteStreamRef.current = remoteStream;
-
-      const videoTracks = localStream.getVideoTracks();
-      if (videoTracks.length > 0) {
-        videoSenderRef.current = pc.addTrack(videoTracks[0], localStream);
-        setIsCamOff(false);
-      } else {
-        const videoTx = pc.addTransceiver("video", { direction: "sendrecv" });
-        videoSenderRef.current = videoTx.sender;
-        setIsCamOff(true);
-      }
-
-      const audioTracks = localStream.getAudioTracks();
-      if (audioTracks.length > 0) {
-        pc.addTrack(audioTracks[0], localStream);
-        setIsMicMuted(false);
-      } else {
-        pc.addTransceiver("audio", { direction: "recvonly" });
-        setIsMicMuted(true);
-      }
-
-      pc.ontrack = (event) => {
-        if (event.track.kind === "video") {
-          setHasRemoteVideo(true);
-          event.track.onended = () => setHasRemoteVideo(false);
-        }
-        if (event.streams && event.streams[0]) {
-          event.streams[0].getTracks().forEach((track) => {
-            if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
-              remoteStream.addTrack(track);
-            }
-          });
+        if (!isGroupRef.current && peersRef.current.size === 0 && !pendingInviteRef.current) {
+          burnAndReset(false, "P2P channel closed. Chat & keys wiped from RAM.");
         } else {
-          remoteStream.addTrack(event.track);
-        }
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = remoteStream;
+          appendChatMessage("system", "GhostMeet", `${link.name} disconnected.`);
+          syncBackendCallStatus();
         }
       };
-
-      pc.onconnectionstatechange = () => {
-        const state = pc.connectionState;
-        if (state === "connected") {
-          enterInCall(activeTransport);
-        } else if (
-          state === "failed" ||
-          state === "closed" ||
-          (state === "disconnected" && hasConnectedRef.current)
-        ) {
-          burnAndReset(false, "P2P connection lost. All session data wiped from RAM.");
-        }
-      };
-
-      peerRef.current = pc;
-      return pc;
     },
-    [burnAndReset, enterInCall, stopAllMediaAndPeer]
+    [
+      appendChatMessage,
+      burnAndReset,
+      closePeerLink,
+      sendToLink,
+      stopCountdownTimer,
+      syncBackendCallStatus,
+      syncPeerSummaries,
+    ]
   );
 
-  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
-    while (pendingIceRef.current.length > 0) {
-      const candidate = pendingIceRef.current.shift();
-      if (candidate) {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-      }
-    }
-  }, []);
-
-  // Rebind video streams whenever entering in-call view
   useEffect(() => {
-    if (view === "in-call") {
-      if (localVideoRef.current && localStreamRef.current) {
-        localVideoRef.current.srcObject = localStreamRef.current;
-      }
-      if (remoteVideoRef.current && remoteStreamRef.current) {
-        remoteVideoRef.current.srcObject = remoteStreamRef.current;
-      }
-    }
-  }, [view]);
+    handleChannelMessageRef.current = async (link: PeerLink, msg: GhostChannelMessage) => {
+      switch (msg.type) {
+        case "hello": {
+          link.peerId = msg.peerId;
+          link.name = msg.name;
+          link.callMode = msg.callMode;
 
-  // Core Host Flow (parameterized so both UI button & MCP `create_ephemeral_room` reuse it)
-  const startHostingWithCode = useCallback(
-    async (pregeneratedCode?: string) => {
-      setBurnNotice(null);
-      setIsBusy(true);
-      setShowManualFallback(false);
+          if (!isHostRef.current) {
+            setRoomName(msg.roomName);
+            setIsGroup(msg.isGroup);
+            setAllowPeerInvite(msg.allowPeerInvite);
+          }
+
+          appendChatMessage("system", "GhostMeet", `${msg.name} joined the chat.`);
+
+          if (msg.callMode !== "chat" && callModeRef.current === "chat") {
+            if (!isHostRef.current && inviteOptionsRef.current.entryMode === "call") {
+              startOrSwitchCall(msg.callMode).catch(() => {});
+            } else {
+              setIncomingCallAlert({ fromName: msg.name, mode: msg.callMode });
+            }
+          }
+          syncPeerSummaries();
+          syncBackendCallStatus();
+          break;
+        }
+
+        case "peer-list": {
+          for (const target of msg.peers) {
+            if (target.peerId === localPeerIdRef.current) continue;
+            if (findLinkByPeerId(target.peerId)) continue;
+
+            const meshLink = createChatPeerLink(
+              target.name,
+              localPeerIdRef.current < target.peerId,
+              link.transport,
+              target.peerId
+            );
+            const dc = meshLink.pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
+            attachDataChannelToLink(meshLink, dc);
+            peersRef.current.set(meshLink.id, meshLink);
+
+            try {
+              const offer = await meshLink.pc.createOffer();
+              await meshLink.pc.setLocalDescription(offer);
+              const completeOffer = await waitForIceGathering(meshLink.pc, 2500);
+              sendToLink(link, {
+                type: "mesh-signal",
+                from: localPeerIdRef.current,
+                fromName: displayNameRef.current,
+                to: target.peerId,
+                sdp: completeOffer,
+              });
+            } catch {
+              peersRef.current.delete(meshLink.id);
+              closePeerLink(meshLink);
+            }
+          }
+          break;
+        }
+
+        case "mesh-signal": {
+          if (msg.to !== localPeerIdRef.current) {
+            const targetLink = findLinkByPeerId(msg.to);
+            if (targetLink) {
+              sendToLink(targetLink, msg);
+            }
+            return;
+          }
+
+          if (msg.sdp.type === "offer") {
+            let meshLink = findLinkByPeerId(msg.from);
+            if (!meshLink) {
+              meshLink = createChatPeerLink(
+                msg.fromName,
+                localPeerIdRef.current < msg.from,
+                link.transport,
+                msg.from
+              );
+              meshLink.pc.ondatachannel = (ev) => attachDataChannelToLink(meshLink!, ev.channel);
+              peersRef.current.set(meshLink.id, meshLink);
+            }
+
+            await meshLink.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            const answer = await meshLink.pc.createAnswer();
+            await meshLink.pc.setLocalDescription(answer);
+            const completeAnswer = await waitForIceGathering(meshLink.pc, 2500);
+            sendToLink(link, {
+              type: "mesh-signal",
+              from: localPeerIdRef.current,
+              fromName: displayNameRef.current,
+              to: msg.from,
+              sdp: completeAnswer,
+            });
+          } else if (msg.sdp.type === "answer") {
+            const meshLink = findLinkByPeerId(msg.from);
+            if (meshLink) {
+              await meshLink.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            }
+          }
+          break;
+        }
+
+        case "chat": {
+          appendChatMessage("peer", msg.senderName, msg.text, msg.id, msg.ts);
+          break;
+        }
+
+        case "caption": {
+          addTranscriptLine(msg.speaker, msg.text, msg.ts);
+          break;
+        }
+
+        case "call-state": {
+          link.callMode = msg.mode;
+          if (msg.mode === "chat") {
+            link.hasVideo = false;
+            appendChatMessage("system", "GhostMeet", `${msg.name} left the call.`);
+          } else {
+            appendChatMessage(
+              "system",
+              "GhostMeet",
+              `${msg.name} started a ${msg.mode === "video" ? "Video" : "Voice"} Call.`
+            );
+            if (callModeRef.current === "chat") {
+              setIncomingCallAlert({ fromName: msg.name, mode: msg.mode });
+            }
+          }
+          syncPeerSummaries();
+          break;
+        }
+
+        case "renegotiate": {
+          try {
+            const offerCollision =
+              msg.sdp.type === "offer" &&
+              (link.makingOffer || link.pc.signalingState !== "stable");
+
+            if (offerCollision && !link.polite) {
+              return;
+            }
+
+            await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            if (msg.sdp.type === "offer") {
+              const answer = await link.pc.createAnswer();
+              await link.pc.setLocalDescription(answer);
+              sendToLink(link, {
+                type: "renegotiate",
+                from: localPeerIdRef.current,
+                sdp: answer,
+              });
+            }
+          } catch {
+            // Ignore transient renegotiation collision
+          }
+          break;
+        }
+
+        case "burn": {
+          if (!isGroupRef.current) {
+            burnAndReset(
+              false,
+              `${msg.fromName} ended and wiped the session. All messages erased from RAM.`
+            );
+          } else {
+            peersRef.current.delete(link.id);
+            closePeerLink(link);
+            syncPeerSummaries();
+            appendChatMessage("system", "GhostMeet", `${msg.fromName} wiped and left the group.`);
+            syncBackendCallStatus();
+          }
+          break;
+        }
+      }
+    };
+  }, [
+    addTranscriptLine,
+    appendChatMessage,
+    attachDataChannelToLink,
+    burnAndReset,
+    closePeerLink,
+    createChatPeerLink,
+    findLinkByPeerId,
+    sendToLink,
+    startOrSwitchCall,
+    syncBackendCallStatus,
+    syncPeerSummaries,
+  ]);
+
+  const generateFreshInvite = useCallback(
+    async (opts: InviteOptions = inviteOptionsRef.current, pregeneratedCode?: string) => {
+      teardownPendingInvite();
+
+      setInviteExpired(false);
+      setCopiedCode(false);
+      setCopiedManual(false);
       setManualOfferToken("");
       setManualAnswerToken("");
-      setCopiedCode(false);
-      setSecondsLeft(INVITE_TTL);
-      setTransport("dht");
-      setP2pStatus("Generating ephemeral keys & binding IPv6-prioritized P2P listener...");
-      setView("hosting");
+      setInviteTotalSecs(opts.ttlSecs);
+      setSecondsLeft(opts.ttlSecs);
+      setInviteStatus("Generating single-use encrypted token & binding P2P listener...");
 
       try {
         let code = pregeneratedCode;
@@ -670,27 +1238,36 @@ export default function App() {
         }
         setInviteCode(code);
 
-        const pc = await setupPeerConnection("dht");
-        const dc = pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
-        attachDataChannel(dc, "dht");
+        const link = createChatPeerLink("Invited Peer", false, "dht");
+        const dc = link.pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
+        attachDataChannelToLink(link, dc);
 
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        const completeOffer = await waitForIceGathering(pc);
+        const offer = await link.pc.createOffer();
+        await link.pc.setLocalDescription(offer);
+        const completeOffer = await waitForIceGathering(link.pc);
 
         setManualOfferToken(encodeSdpToken(completeOffer));
+        pendingInviteRef.current = {
+          link,
+          code,
+          ttlSecs: opts.ttlSecs,
+          options: opts,
+        };
 
         try {
           await invoke("start_host_session", {
             code,
             offerSdp: JSON.stringify(completeOffer),
+            ttlSecs: opts.ttlSecs,
           });
         } catch {
-          setP2pStatus("Browser preview mode: use Manual SDP Fallback below (60s timer active).");
+          setInviteStatus("Browser preview mode: use Manual SDP Fallback tab.");
           countdownTimerRef.current = window.setInterval(() => {
             setSecondsLeft((prev) => {
               if (prev <= 1) {
-                expireHostSession();
+                teardownPendingInvite();
+                setInviteExpired(true);
+                setInviteStatus("Code expired. Generate a fresh code to invite someone.");
                 return 0;
               }
               return prev - 1;
@@ -698,15 +1275,187 @@ export default function App() {
           }, 1000);
         }
 
-        setIsBusy(false);
+        syncBackendCallStatus(undefined, undefined, true, opts.ttlSecs);
       } catch (err) {
-        burnAndReset(false, `Could not start invite session: ${String(err)}`);
+        setInviteStatus(`Invite error: ${String(err)}`);
       }
     },
-    [attachDataChannel, burnAndReset, expireHostSession, setupPeerConnection]
+    [
+      attachDataChannelToLink,
+      createChatPeerLink,
+      syncBackendCallStatus,
+      teardownPendingInvite,
+    ]
   );
 
-  // Mount-time listeners: beforeunload wipe, LAN mDNS/WS, DHT events, and MCP events
+  const handleStartDirectChat = async (pregeneratedCode?: string) => {
+    setBurnNotice(null);
+    setRoomName("1-on-1 Ephemeral Chat");
+    roomNameRef.current = "1-on-1 Ephemeral Chat";
+    setIsGroup(false);
+    isGroupRef.current = false;
+    setIsHost(true);
+    isHostRef.current = true;
+    setAllowPeerInvite(true);
+    allowPeerInviteRef.current = true;
+    setTransport("dht");
+    setCallMode("chat");
+    setView("chat");
+    setInviteTab("code");
+    setShowInviteModal(true);
+    appendChatMessage(
+      "system",
+      "GhostMeet",
+      "Created RAM-only 1-on-1 chat. Share your invite code below."
+    );
+    await generateFreshInvite(inviteOptionsRef.current, pregeneratedCode);
+  };
+
+  const handleCreateGroupRoom = async (e: FormEvent) => {
+    e.preventDefault();
+    const chosenName = groupNameInput.trim() || "Ghost Group";
+    setBurnNotice(null);
+    setShowGroupSetup(false);
+    setGroupNameInput("");
+    setRoomName(chosenName);
+    roomNameRef.current = chosenName;
+    setIsGroup(true);
+    isGroupRef.current = true;
+    setIsHost(true);
+    isHostRef.current = true;
+    setAllowPeerInvite(inviteOptionsRef.current.allowPeerInvite);
+    allowPeerInviteRef.current = inviteOptionsRef.current.allowPeerInvite;
+    setTransport("dht");
+    setCallMode("chat");
+    setView("chat");
+    setInviteTab("code");
+    setShowInviteModal(true);
+    appendChatMessage(
+      "system",
+      "GhostMeet",
+      `Created group "${chosenName}". Invite peers anytime with "+ Invite".`
+    );
+    await generateFreshInvite(inviteOptionsRef.current);
+  };
+
+  const handleStartSoloLoopback = async () => {
+    try {
+      setBurnNotice(null);
+      setRoomName("Solo Loopback Test");
+      roomNameRef.current = "Solo Loopback Test";
+      setIsGroup(false);
+      isGroupRef.current = false;
+      setIsHost(true);
+      isHostRef.current = true;
+      setAllowPeerInvite(false);
+      setTransport("loopback");
+      transportRef.current = "loopback";
+      setCallMode("chat");
+      callModeRef.current = "chat";
+      setView("chat");
+
+      const session = await createSoloLoopback(
+        () => syncPeerSummaries(),
+        (msg) => {
+          if (msg.type === "chat") {
+            appendChatMessage("peer", msg.senderName, msg.text, msg.id, msg.ts);
+          } else if (msg.type === "caption") {
+            addTranscriptLine(msg.speaker, msg.text, msg.ts);
+          }
+        },
+        () => {
+          syncPeerSummaries();
+          syncBackendCallStatus("loopback", 0, false, 0);
+        }
+      );
+
+      loopbackRef.current = session;
+      syncPeerSummaries();
+      appendChatMessage(
+        "system",
+        "GhostMeet",
+        "Solo Loopback ready! Send a text message below, or click Voice Call / Video Call above."
+      );
+    } catch (err) {
+      burnAndReset(false, `Loopback failed: ${String(err)}`);
+    }
+  };
+
+  const handleInviteLanPeer = async (peer: LanPeer) => {
+    try {
+      setBurnNotice(null);
+      if (viewRef.current === "home") {
+        setRoomName(`Wi-Fi Chat (${peer.name})`);
+        roomNameRef.current = `Wi-Fi Chat (${peer.name})`;
+        setIsGroup(false);
+        isGroupRef.current = false;
+        setIsHost(true);
+        isHostRef.current = true;
+        setAllowPeerInvite(true);
+        setCallMode("chat");
+        setView("chat");
+      }
+
+      const ws = new WebSocket(peer.ws_url);
+      const link = createChatPeerLink(peer.name, false, "lan");
+      link.ws = ws;
+      const dc = link.pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
+      attachDataChannelToLink(link, dc);
+      setShowInviteModal(false);
+
+      link.pc.onicecandidate = (iceEv) => {
+        if (iceEv.candidate && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ice", candidate: iceEv.candidate.toJSON() }));
+        }
+      };
+
+      ws.onopen = async () => {
+        try {
+          const offer = await link.pc.createOffer();
+          await link.pc.setLocalDescription(offer);
+          ws.send(
+            JSON.stringify({
+              type: "offer",
+              sdp: offer,
+              from: displayNameRef.current,
+            })
+          );
+          appendChatMessage("system", "GhostMeet", `Invited ${peer.name} over local Wi-Fi...`);
+        } catch (err) {
+          setInviteStatus(`LAN invite failed: ${String(err)}`);
+        }
+      };
+
+      ws.onmessage = async (msgEv) => {
+        try {
+          const msg = JSON.parse(msgEv.data);
+          if (msg.type === "answer" && msg.sdp) {
+            await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            while (link.pendingIce.length > 0) {
+              const cand = link.pendingIce.shift();
+              if (cand) await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+            }
+          } else if (msg.type === "ice" && msg.candidate) {
+            if (link.pc.remoteDescription) {
+              await link.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(() => {});
+            } else {
+              link.pendingIce.push(msg.candidate);
+            }
+          }
+        } catch {
+          // Ignore malformed WS signal
+        }
+      };
+
+      ws.onerror = () => {
+        appendChatMessage("system", "GhostMeet", `Could not reach ${peer.name} on LAN.`);
+        closePeerLink(link);
+      };
+    } catch (err) {
+      setInviteStatus(`LAN connect failed: ${String(err)}`);
+    }
+  };
+
   useEffect(() => {
     const onBeforeUnload = () => {
       burnAndReset(true);
@@ -726,7 +1475,12 @@ export default function App() {
     });
 
     const unlistenMcpCreate = listen<string>("mcp-create-room", (ev) => {
-      startHostingWithCode(ev.payload).catch(() => {});
+      if (viewRef.current === "chat") {
+        setShowInviteModal(true);
+        generateFreshInvite(inviteOptionsRef.current, ev.payload).catch(() => {});
+      } else {
+        handleStartDirectChat(ev.payload).catch(() => {});
+      }
     });
 
     const unlistenLanFound = listen<LanPeer>("lan-peer-found", (ev) => {
@@ -738,16 +1492,29 @@ export default function App() {
       setLanPeers((prev) => prev.filter((p) => p.id !== ev.payload));
     });
 
+    const lanIncomingSessions = new Map<string, PeerLink>();
+
     const unlistenWsSignal = listen<WsSignalEvent>("ws-signal-received", async (ev) => {
       const { session_id, payload } = ev.payload;
       try {
         if (payload.type === "offer" && payload.sdp) {
           setBurnNotice(null);
-          setTransport("lan");
-          setP2pStatus(`Incoming LAN call from ${payload.from ?? "peer"}...`);
-          const pc = await setupPeerConnection("lan");
-          pc.ondatachannel = (dcEv) => attachDataChannel(dcEv.channel, "lan");
-          pc.onicecandidate = (iceEv) => {
+          if (viewRef.current === "home") {
+            setRoomName(`Wi-Fi Chat (${payload.from ?? "Peer"})`);
+            roomNameRef.current = `Wi-Fi Chat (${payload.from ?? "Peer"})`;
+            setIsGroup(false);
+            isGroupRef.current = false;
+            setIsHost(false);
+            isHostRef.current = false;
+            setAllowPeerInvite(true);
+            setCallMode("chat");
+            setView("chat");
+          }
+
+          const link = createChatPeerLink(payload.from ?? "LAN Peer", true, "lan");
+          lanIncomingSessions.set(session_id, link);
+          link.pc.ondatachannel = (dcEv) => attachDataChannelToLink(link, dcEv.channel);
+          link.pc.onicecandidate = (iceEv) => {
             if (iceEv.candidate) {
               invoke("send_ws_signal", {
                 sessionId: session_id,
@@ -756,61 +1523,73 @@ export default function App() {
             }
           };
 
-          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-          await flushPendingIce(pc);
+          await link.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          while (link.pendingIce.length > 0) {
+            const cand = link.pendingIce.shift();
+            if (cand) await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+          }
 
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-
+          const answer = await link.pc.createAnswer();
+          await link.pc.setLocalDescription(answer);
           await invoke("send_ws_signal", {
             sessionId: session_id,
             message: JSON.stringify({ type: "answer", sdp: answer }),
           });
         } else if (payload.type === "ice" && payload.candidate) {
-          const pc = peerRef.current;
-          if (pc && pc.remoteDescription) {
-            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
-          } else {
-            pendingIceRef.current.push(payload.candidate);
+          const link = lanIncomingSessions.get(session_id);
+          if (link) {
+            if (link.pc.remoteDescription) {
+              await link.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+            } else {
+              link.pendingIce.push(payload.candidate);
+            }
           }
         }
       } catch (err) {
-        setP2pStatus(`LAN signaling error: ${String(err)}`);
+        appendChatMessage("system", "GhostMeet", `LAN signaling error: ${String(err)}`);
       }
     });
 
     const unlistenTick = listen<number>("invite-tick", (ev) => {
-      if (viewRef.current === "hosting") {
+      if (pendingInviteRef.current) {
         setSecondsLeft(ev.payload);
       }
     });
 
     const unlistenExpired = listen<string>("invite-expired", () => {
-      if (viewRef.current === "hosting") {
-        expireHostSession();
+      if (pendingInviteRef.current) {
+        teardownPendingInvite();
+        setInviteExpired(true);
+        setSecondsLeft(0);
+        setInviteStatus("Code expired. Click Generate Fresh Code to invite someone.");
       } else if (viewRef.current === "joining") {
         setIsBusy(false);
-        setP2pStatus("Code expired or unreachable. Try Manual SDP Fallback.");
+        setJoinStatus("Code expired or unreachable. Try Manual SDP Fallback.");
       }
     });
 
     const unlistenStatus = listen<string>("p2p-status", (ev) => {
-      setP2pStatus(ev.payload);
+      if (viewRef.current === "joining") {
+        setJoinStatus(ev.payload);
+      } else {
+        setInviteStatus(ev.payload);
+      }
     });
 
     const unlistenOffer = listen<SignalPayload>("ghost-offer-received", async (ev) => {
       if (viewRef.current !== "joining") return;
       try {
-        setP2pStatus("Host located! Completing direct DTLS-SRTP handshake...");
-        const pc = await setupPeerConnection("dht");
-        pc.ondatachannel = (dcEv) => attachDataChannel(dcEv.channel, "dht");
+        setJoinStatus("Host located! Completing direct DTLS-SRTP DataChannel handshake...");
+        const link = createChatPeerLink("Host", true, "dht");
+        joiningLinkRef.current = link;
+        link.pc.ondatachannel = (dcEv) => attachDataChannelToLink(link, dcEv.channel);
 
         const offer = JSON.parse(ev.payload.sdp) as RTCSessionDescriptionInit;
-        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        await link.pc.setRemoteDescription(new RTCSessionDescription(offer));
 
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        const completeAnswer = await waitForIceGathering(pc);
+        const answer = await link.pc.createAnswer();
+        await link.pc.setLocalDescription(answer);
+        const completeAnswer = await waitForIceGathering(link.pc);
 
         setManualAnswerToken(encodeSdpToken(completeAnswer));
         await invoke("publish_guest_answer", {
@@ -818,24 +1597,21 @@ export default function App() {
         });
       } catch (err) {
         setIsBusy(false);
-        setP2pStatus(`Handshake failed: ${String(err)}`);
+        setJoinStatus(`Handshake failed: ${String(err)}`);
       }
     });
 
     const unlistenAnswer = listen<SignalPayload>("ghost-answer-received", async (ev) => {
-      if (viewRef.current !== "hosting") return;
-      if (normalizeInviteToken(ev.payload.code) !== normalizeInviteToken(inviteCodeRef.current)) {
-        return;
-      }
-      const pc = peerRef.current;
-      if (!pc) return;
+      const pending = pendingInviteRef.current;
+      if (!pending) return;
+      if (normalizeInviteToken(ev.payload.code) !== normalizeInviteToken(pending.code)) return;
 
       try {
         const answer = JSON.parse(ev.payload.sdp) as RTCSessionDescriptionInit;
-        await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        setP2pStatus("Establishing direct P2P media stream...");
+        await pending.link.pc.setRemoteDescription(new RTCSessionDescription(answer));
+        setInviteStatus("Peer answered! Opening encrypted P2P chat...");
       } catch (err) {
-        setP2pStatus(`Failed to apply peer answer: ${String(err)}`);
+        setInviteStatus(`Failed to apply peer answer: ${String(err)}`);
       }
     });
 
@@ -851,151 +1627,10 @@ export default function App() {
       unlistenStatus.then((fn) => fn());
       unlistenOffer.then((fn) => fn());
       unlistenAnswer.then((fn) => fn());
-      stopTimers();
-      stopAllMediaAndPeer();
-      invoke("wipe_all_state").catch(() => {});
+      burnAndReset(false);
     };
-  }, [
-    attachDataChannel,
-    burnAndReset,
-    expireHostSession,
-    flushPendingIce,
-    setupPeerConnection,
-    startHostingWithCode,
-    stopAllMediaAndPeer,
-    stopTimers,
-  ]);
-
-  // --- 1-Click Offline LAN Connect (mDNS + Local WebSocket) ---
-  const handleConnectLanPeer = async (peer: LanPeer) => {
-    try {
-      setBurnNotice(null);
-      setTransport("lan");
-      setP2pStatus(`Connecting to ${peer.name} on local Wi-Fi...`);
-      const ws = new WebSocket(peer.ws_url);
-      const pc = await setupPeerConnection("lan");
-      const dc = pc.createDataChannel("ghostmeet-ephemeral", { ordered: true });
-      attachDataChannel(dc, "lan");
-      outgoingWsRef.current = ws;
-
-      pc.onicecandidate = (iceEv) => {
-        if (iceEv.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ice", candidate: iceEv.candidate.toJSON() }));
-        }
-      };
-
-      ws.onopen = async () => {
-        try {
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          ws.send(
-            JSON.stringify({
-              type: "offer",
-              sdp: offer,
-              from: localLanInfo?.name ?? "GhostPeer",
-            })
-          );
-        } catch (err) {
-          setP2pStatus(`LAN offer failed: ${String(err)}`);
-        }
-      };
-
-      ws.onmessage = async (msgEv) => {
-        try {
-          const msg = JSON.parse(msgEv.data);
-          if (msg.type === "answer" && msg.sdp) {
-            await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-            await flushPendingIce(pc);
-          } else if (msg.type === "ice" && msg.candidate) {
-            if (pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-            } else {
-              pendingIceRef.current.push(msg.candidate);
-            }
-          }
-        } catch (err) {
-          setP2pStatus(`LAN WS error: ${String(err)}`);
-        }
-      };
-
-      ws.onerror = () => {
-        setP2pStatus(`Could not reach ${peer.name} at ${peer.ws_url}`);
-      };
-    } catch (err) {
-      setP2pStatus(`LAN connect failed: ${String(err)}`);
-    }
-  };
-
-  // --- 1-Click Solo Loopback Test ---
-  const handleStartSoloLoopback = async () => {
-    try {
-      setBurnNotice(null);
-      stopAllMediaAndPeer();
-
-      const localStream = await getLocalMediaStream();
-      localStreamRef.current = localStream;
-      setIsCamOff(localStream.getVideoTracks().length === 0);
-      setIsMicMuted(localStream.getAudioTracks().length === 0);
-
-      const session = await createSoloLoopback(
-        localStream,
-        (remStream, remoteHasVideo) => {
-          remoteStreamRef.current = remStream;
-          setHasRemoteVideo(remoteHasVideo);
-          if (remoteVideoRef.current) {
-            remoteVideoRef.current.srcObject = remStream;
-          }
-        },
-        handleIncomingChannelMessage,
-        () => enterInCall("loopback")
-      );
-
-      loopbackRef.current = session;
-      dataChannelRef.current = session.dcA;
-      videoSenderRef.current = session.videoSender;
-      remoteStreamRef.current = session.remoteStream;
-      enterInCall("loopback");
-    } catch (err) {
-      burnAndReset(false, `Loopback test failed: ${String(err)}`);
-    }
-  };
-
-  // --- Clipboard & Manual Fallback Handlers ---
-  const handleCopyCode = async () => {
-    if (!inviteCode) return;
-    try {
-      await navigator.clipboard.writeText(inviteCode);
-      setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
-
-  const handleCopyManualToken = async (value: string) => {
-    if (!value) return;
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedManual(true);
-      window.setTimeout(() => setCopiedManual(false), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
-
-  const handleHostApplyManualAnswer = async () => {
-    const pc = peerRef.current;
-    if (!pc || !manualAnswerToken.trim()) return;
-    try {
-      const answer = decodeSdpToken(manualAnswerToken);
-      await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      await invoke("lock_and_close_discovery").catch(() => {});
-      setTransport("manual");
-      setP2pStatus("Manual answer applied! Locking code & connecting P2P...");
-    } catch (err) {
-      setP2pStatus(`Invalid manual answer token: ${String(err)}`);
-    }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleOpenJoinScreen = () => {
     setBurnNotice(null);
@@ -1004,7 +1639,7 @@ export default function App() {
     setManualAnswerToken("");
     setShowManualFallback(false);
     setIsBusy(false);
-    setP2pStatus("Paste the 1-minute code (ghostmeet://GM-XXXX-XXXX) shared by your peer.");
+    setJoinStatus("Paste the invite code (ghostmeet://GM-XXXX-XXXX) shared by your peer.");
     setView("joining");
   };
 
@@ -1012,53 +1647,71 @@ export default function App() {
     e.preventDefault();
     const cleaned = guestCodeInput.trim();
     if (!cleaned) {
-      setP2pStatus("Please enter an invite code.");
+      setJoinStatus("Please enter an invite code.");
       return;
     }
 
+    setIsHost(false);
+    isHostRef.current = false;
     setIsBusy(true);
     setTransport("dht");
-    setP2pStatus(`Locating peer via decentralized P2P network...`);
-    syncBackendCallStatus("joining", false, "dht", 0, false, 0);
+    setJoinStatus("Locating peer via decentralized P2P network...");
+    syncBackendCallStatus("joining", 0, false, 0);
 
     try {
       await invoke("join_with_code", { code: cleaned });
     } catch (err) {
       setIsBusy(false);
-      setP2pStatus(`Automatic P2P unavailable (${String(err)}). Use Manual SDP Fallback below.`);
+      setJoinStatus(`Automatic P2P unavailable (${String(err)}). Use Manual SDP Fallback.`);
       setShowManualFallback(true);
     }
   };
 
   const handleGuestManualOffer = async () => {
     if (!manualOfferToken.trim()) {
-      setP2pStatus("Paste the host's manual SDP offer first.");
+      setJoinStatus("Paste the host's manual SDP offer first.");
       return;
     }
     try {
+      setIsHost(false);
+      isHostRef.current = false;
       setIsBusy(true);
       setTransport("manual");
-      setP2pStatus("Generating manual WebRTC answer...");
-      const pc = await setupPeerConnection("manual");
-      pc.ondatachannel = (ev) => attachDataChannel(ev.channel, "manual");
+      setJoinStatus("Generating manual WebRTC answer...");
+
+      const link = createChatPeerLink("Host", true, "manual");
+      joiningLinkRef.current = link;
+      link.pc.ondatachannel = (ev) => attachDataChannelToLink(link, ev.channel);
 
       const offer = decodeSdpToken(manualOfferToken);
-      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      await link.pc.setRemoteDescription(new RTCSessionDescription(offer));
 
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      const completeAnswer = await waitForIceGathering(pc);
+      const answer = await link.pc.createAnswer();
+      await link.pc.setLocalDescription(answer);
+      const completeAnswer = await waitForIceGathering(link.pc);
 
       setManualAnswerToken(encodeSdpToken(completeAnswer));
-      setP2pStatus("Answer generated! Send it back to the host to connect.");
+      setJoinStatus("Answer generated! Send it back to the host to enter the chat.");
       setIsBusy(false);
     } catch (err) {
       setIsBusy(false);
-      setP2pStatus(`Invalid host offer token: ${String(err)}`);
+      setJoinStatus(`Invalid host offer token: ${String(err)}`);
     }
   };
 
-  // --- In-Call Media, Captions, Chat, and Local Ollama AI ---
+  const handleHostApplyManualAnswer = async () => {
+    const pending = pendingInviteRef.current;
+    if (!pending || !manualAnswerToken.trim()) return;
+    try {
+      const answer = decodeSdpToken(manualAnswerToken);
+      await pending.link.pc.setRemoteDescription(new RTCSessionDescription(answer));
+      await invoke("lock_and_close_discovery").catch(() => {});
+      setInviteStatus("Manual answer applied! Connecting into chat...");
+    } catch (err) {
+      setInviteStatus(`Invalid manual answer token: ${String(err)}`);
+    }
+  };
+
   const toggleMic = () => {
     const tracks = localStreamRef.current?.getAudioTracks() ?? [];
     if (tracks.length === 0) return;
@@ -1069,7 +1722,11 @@ export default function App() {
     setIsMicMuted(nextMuted);
   };
 
-  const toggleCamera = () => {
+  const toggleCamera = async () => {
+    if (callMode === "audio") {
+      await startOrSwitchCall("video");
+      return;
+    }
     const tracks = localStreamRef.current?.getVideoTracks() ?? [];
     if (tracks.length === 0) return;
     const nextOff = !isCamOff;
@@ -1084,13 +1741,18 @@ export default function App() {
       screenStreamRef.current.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
     }
+
     const camTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
-    if (videoSenderRef.current) {
-      await videoSenderRef.current.replaceTrack(camTrack).catch(() => {});
+    if (transportRef.current === "loopback" && loopbackRef.current) {
+      await loopbackRef.current.replaceVideoTrack(camTrack);
+    } else {
+      for (const link of peersRef.current.values()) {
+        if (link.videoSender) {
+          await link.videoSender.replaceTrack(camTrack).catch(() => {});
+        }
+      }
     }
-    if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
-    }
+    setLocalStreamState(localStreamRef.current);
     setIsScreenSharing(false);
   }, []);
 
@@ -1099,7 +1761,7 @@ export default function App() {
       await stopScreenShare();
       return;
     }
-    if (!navigator.mediaDevices?.getDisplayMedia || !videoSenderRef.current) return;
+    if (!navigator.mediaDevices?.getDisplayMedia) return;
 
     try {
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
@@ -1110,10 +1772,34 @@ export default function App() {
       if (!screenTrack) return;
 
       screenStreamRef.current = displayStream;
-      await videoSenderRef.current.replaceTrack(screenTrack);
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = displayStream;
+
+      if (transportRef.current === "loopback" && loopbackRef.current) {
+        await loopbackRef.current.replaceVideoTrack(screenTrack);
+      } else {
+        for (const link of peersRef.current.values()) {
+          if (link.videoSender) {
+            await link.videoSender.replaceTrack(screenTrack).catch(() => {});
+          } else {
+            link.videoSender = link.pc.addTrack(screenTrack, displayStream);
+            if (link.dc?.readyState === "open" && !link.makingOffer) {
+              link.makingOffer = true;
+              try {
+                const offer = await link.pc.createOffer();
+                await link.pc.setLocalDescription(offer);
+                sendToLink(link, {
+                  type: "renegotiate",
+                  from: localPeerIdRef.current,
+                  sdp: offer,
+                });
+              } finally {
+                link.makingOffer = false;
+              }
+            }
+          }
+        }
       }
+
+      setLocalStreamState(displayStream);
       setIsScreenSharing(true);
       screenTrack.onended = () => {
         stopScreenShare().catch(() => {});
@@ -1121,6 +1807,27 @@ export default function App() {
     } catch {
       // Cancelled screen picker
     }
+  };
+
+  const handleSendChat = (e: FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+
+    const msgId = crypto.randomUUID();
+    const ts = Date.now();
+    const wireMsg: GhostChannelMessage = {
+      type: "chat",
+      id: msgId,
+      senderId: localPeerIdRef.current,
+      senderName: displayNameRef.current,
+      text,
+      ts,
+    };
+
+    broadcastToAllPeers(wireMsg);
+    appendChatMessage("me", displayNameRef.current, text, msgId, ts);
+    setChatInput("");
   };
 
   const toggleCaptions = () => {
@@ -1136,8 +1843,7 @@ export default function App() {
 
     if (!SpeechCtor) {
       setCaptionStatus("Speech API unavailable in this WebView — type manual notes below.");
-      setIsDrawerOpen(true);
-      setDrawerTab("notes");
+      setShowNotesDrawer(true);
       return;
     }
 
@@ -1152,11 +1858,13 @@ export default function App() {
         const text = res[0]?.transcript?.trim() ?? "";
         if (res.isFinal && text) {
           const ts = Date.now();
-          addTranscriptLine("You", text, ts);
-          if (dataChannelRef.current?.readyState === "open") {
-            const wireMsg: GhostChannelMessage = { type: "caption", text, ts };
-            dataChannelRef.current.send(JSON.stringify(wireMsg));
-          }
+          addTranscriptLine(displayNameRef.current, text, ts);
+          broadcastToAllPeers({
+            type: "caption",
+            speaker: displayNameRef.current,
+            text,
+            ts,
+          });
         }
       }
     };
@@ -1188,37 +1896,17 @@ export default function App() {
     }
   };
 
-  const handleSendChat = (e: FormEvent) => {
-    e.preventDefault();
-    const text = chatInput.trim();
-    if (!text) return;
-    const dc = dataChannelRef.current;
-    if (!dc || dc.readyState !== "open") return;
-
-    const msgId = crypto.randomUUID();
-    const ts = Date.now();
-    const wireMsg: GhostChannelMessage = { type: "chat", id: msgId, text, ts };
-    dc.send(JSON.stringify(wireMsg));
-
-    const localEntry: ChatMessage = { id: msgId, sender: "me", text, ts };
-    messagesRef.current.push(localEntry);
-    setMessages([...messagesRef.current]);
-    setChatInput("");
-  };
-
   const handleAddManualNote = (e: FormEvent) => {
     e.preventDefault();
     if (!noteInput.trim()) return;
     const ts = Date.now();
-    addTranscriptLine("You", noteInput.trim(), ts);
-    if (dataChannelRef.current?.readyState === "open") {
-      const wireMsg: GhostChannelMessage = {
-        type: "caption",
-        text: noteInput.trim(),
-        ts,
-      };
-      dataChannelRef.current.send(JSON.stringify(wireMsg));
-    }
+    addTranscriptLine(displayNameRef.current, noteInput.trim(), ts);
+    broadcastToAllPeers({
+      type: "caption",
+      speaker: displayNameRef.current,
+      text: noteInput.trim(),
+      ts,
+    });
     setNoteInput("");
   };
 
@@ -1229,7 +1917,7 @@ export default function App() {
       .join("\n");
 
     if (!formatted.trim()) {
-      setAiError("Transcript is empty. Turn on Live Captions or add notes first.");
+      setAiError("Transcript is empty. Turn on Captions or add notes first.");
       return;
     }
 
@@ -1254,9 +1942,9 @@ export default function App() {
       .join("\n");
 
     const markdown = [
-      "# GhostMeet Ephemeral Session Notes",
+      `# GhostMeet Ephemeral Notes — ${roomName}`,
       `- Exported: ${new Date().toISOString()}`,
-      `- Mode: ${transportRef.current.toUpperCase()}`,
+      `- Mode: ${isGroup ? "Group Chat" : "1-on-1"} (${transportRef.current.toUpperCase()})`,
       "",
       "## AI Summary (Local Ollama)",
       aiSummary.trim() || "_No AI summary generated._",
@@ -1276,6 +1964,9 @@ export default function App() {
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
+
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 2000);
 
     window.setTimeout(() => {
       URL.revokeObjectURL(url);
@@ -1297,14 +1988,22 @@ export default function App() {
 
   const countdownSeverity =
     secondsLeft <= 10 ? "critical" : secondsLeft <= 20 ? "warning" : "normal";
-  const ringOffset = RING_CIRCUMFERENCE * (1 - Math.max(0, secondsLeft) / INVITE_TTL);
+  const ringOffset =
+    RING_CIRCUMFERENCE * (1 - Math.max(0, secondsLeft) / Math.max(1, inviteTotalSecs));
+
+  const canInvitePeers = transport !== "loopback" && (isHost || allowPeerInvite);
 
   return (
     <div className="app-shell">
+      <div className="ambient-glow" aria-hidden="true" />
+
       <header className="topbar">
         <div className="brand">
-          <span className="brand-dot" />
+          <div className="brand-emblem">
+            <Ghost size={17} strokeWidth={2} />
+          </div>
           <span className="brand-name">GhostMeet</span>
+          <span className="brand-tag">P2P</span>
         </div>
 
         <div className="topbar-right">
@@ -1313,52 +2012,80 @@ export default function App() {
             className={`mcp-badge ${mcpInfo.running ? "online" : ""}`}
             onClick={() => setShowMcpModal((v) => !v)}
             title="View embedded Model Context Protocol (MCP) setup"
+            aria-label="MCP Server Configuration"
           >
-            MCP :{mcpInfo.port} {mcpInfo.running ? "• Ready" : ""}
+            <Cpu size={13} strokeWidth={1.8} />
+            <span>MCP :{mcpInfo.port}</span>
+            {mcpInfo.running && <span className="status-dot purple" />}
           </button>
 
-          {view === "hosting" && (
-            <span className={`countdown-badge ${countdownSeverity}`}>
-              Expires in {formatTimer(secondsLeft)}
-            </span>
-          )}
-
-          {view === "in-call" && (
+          {view === "chat" && callMode !== "chat" && (
             <span className="live-badge">
-              {transport === "loopback" ? "Solo Loopback" : "DTLS-SRTP P2P"} •{" "}
-              {formatTimer(callSeconds)}
+              {callMode === "video" ? <Video size={13} /> : <Phone size={13} />}
+              <span>
+                {callMode === "video" ? "Video Call" : "Voice Call"} • {formatTimer(callSeconds)}
+              </span>
             </span>
           )}
 
-          <span className="security-badge">RAM-Only • Zero Server</span>
+          {view === "chat" && pendingInviteRef.current && !inviteExpired && (
+            <button
+              type="button"
+              className={`countdown-badge ${countdownSeverity}`}
+              onClick={() => setShowInviteModal(true)}
+            >
+              Invite {formatTimer(secondsLeft)}
+            </button>
+          )}
 
-          {view === "in-call" && (
+          <span className="security-badge">
+            <ShieldCheck size={13} strokeWidth={1.9} />
+            <span>RAM-Only • Zero Server</span>
+          </span>
+
+          {view === "chat" && (
             <button
               className="btn-burn"
               onClick={() =>
                 burnAndReset(true, "Session ended & wiped. No trace remains in RAM or disk.")
               }
             >
-              End &amp; Wipe
+              <Flame size={15} strokeWidth={1.9} />
+              <span>End &amp; Wipe</span>
             </button>
           )}
         </div>
       </header>
 
-      {/* MCP Setup Popover */}
+      {/* MCP Setup Modal */}
       {showMcpModal && (
-        <div className="mcp-backdrop" onClick={() => setShowMcpModal(false)}>
-          <div className="mcp-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="mcp-modal-header">
-              <h3>Embedded MCP Server (100% Local)</h3>
-              <button className="btn-ghost" onClick={() => setShowMcpModal(false)}>
-                Close
+        <div className="modal-backdrop" onClick={() => setShowMcpModal(false)}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Embedded MCP Server"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-title-row">
+                <span className="icon-pill purple">
+                  <Cpu size={16} />
+                </span>
+                <h3>Embedded MCP Server (100% Local)</h3>
+              </div>
+              <button
+                className="btn-icon"
+                onClick={() => setShowMcpModal(false)}
+                aria-label="Close modal"
+              >
+                <X size={16} />
               </button>
             </div>
             <p className="muted">
               Connect Claude Desktop, Cursor, or Windsurf to GhostMeet on{" "}
-              <code>{mcpInfo.sse_endpoint}</code> (or Streamable HTTP{" "}
-              <code>{mcpInfo.http_endpoint}</code>, or CLI flag <code>--mcp-stdio</code>).
+              <code>{mcpInfo.sse_endpoint}</code> (Streamable HTTP:{" "}
+              <code>{mcpInfo.http_endpoint}</code>, or <code>--mcp-stdio</code>).
             </p>
             <div className="mcp-tools-list">
               <span>create_ephemeral_room</span>
@@ -1375,7 +2102,8 @@ export default function App() {
                   window.setTimeout(() => setCopiedMcpConfig(false), 1600);
                 }}
               >
-                {copiedMcpConfig ? "Copied JSON!" : "Copy MCP Config"}
+                {copiedMcpConfig ? <Check size={15} /> : <Copy size={15} />}
+                <span>{copiedMcpConfig ? "Copied JSON!" : "Copy MCP Config"}</span>
               </button>
             </div>
           </div>
@@ -1386,53 +2114,159 @@ export default function App() {
       {view === "home" && (
         <main className="center-stage">
           <div className="hero">
-            <h1>Zero-trace P2P video, MCP &amp; local AI.</h1>
-            <p className="subtitle">
-              100% serverless WebRTC with 60-second ephemeral invites, offline LAN discovery,
-              built-in MCP agent tools, and on-device Ollama summaries.
-            </p>
-            {burnNotice && <div className="burn-banner">{burnNotice}</div>}
-
-            <div className="home-actions">
-              <button className="action-card primary" onClick={() => startHostingWithCode()}>
-                <span className="action-title">Generate 1-Min Invite Code</span>
-                <span className="action-desc">
-                  Create a single-use encrypted token that self-destructs in 60 seconds.
-                </span>
-              </button>
-
-              <button className="action-card" onClick={handleOpenJoinScreen}>
-                <span className="action-title">Enter Invite Code</span>
-                <span className="action-desc">
-                  Join a host directly over decentralized DHT + hole-punching.
-                </span>
-              </button>
-
-              <button className="action-card loopback" onClick={handleStartSoloLoopback}>
-                <span className="action-title">Test Solo Loopback</span>
-                <span className="action-desc">
-                  Verify HD video, mic, chat, captions, and Ollama AI notes in 1 click.
-                </span>
-              </button>
+            <div className="hero-eyebrow">
+              <ShieldCheck size={14} strokeWidth={1.9} />
+              <span>Serverless WebRTC • DTLS-SRTP • Zero Disk Persistence</span>
             </div>
+            <h1>Ephemeral P2P chat first. Call on click.</h1>
+            <p className="subtitle">
+              Launch a private 1-on-1 chat or encrypted group mesh, invite peers with
+              self-destructing options, and step into Voice or Video whenever you&apos;re ready.
+            </p>
+
+            {burnNotice && (
+              <div className="burn-banner">
+                <ShieldCheck size={16} />
+                <span>{burnNotice}</span>
+              </div>
+            )}
+
+            <div className="identity-bar">
+              <label htmlFor="display-name">
+                <User size={14} />
+                <span>Ephemeral Identity (RAM-Only)</span>
+              </label>
+              <input
+                id="display-name"
+                type="text"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                maxLength={28}
+                placeholder="Ghost-1234"
+              />
+            </div>
+
+            {showGroupSetup ? (
+              <form className="group-create-box" onSubmit={handleCreateGroupRoom}>
+                <div className="modal-header">
+                  <div className="modal-title-row">
+                    <span className="icon-pill purple">
+                      <Users size={16} />
+                    </span>
+                    <h3>Create Ephemeral Chat Group</h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => setShowGroupSetup(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="join-form">
+                  <input
+                    type="text"
+                    className="code-input"
+                    value={groupNameInput}
+                    onChange={(e) => setGroupNameInput(e.target.value)}
+                    placeholder="Group Name (e.g. Design Sync)"
+                    autoFocus
+                    maxLength={40}
+                  />
+                  <button type="submit" className="btn-primary">
+                    <span>Create Group &amp; Invite</span>
+                    <ArrowRight size={15} />
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="home-actions">
+                <button className="action-card primary" onClick={() => handleStartDirectChat()}>
+                  <div className="action-card-top">
+                    <span className="action-icon primary">
+                      <MessageSquarePlus size={19} strokeWidth={1.8} />
+                    </span>
+                    <ArrowRight size={16} className="action-arrow" />
+                  </div>
+                  <span className="action-title">New 1-on-1 Chat</span>
+                  <span className="action-desc">
+                    Open a private text chat with an ephemeral invite code, then click Voice or
+                    Video anytime.
+                  </span>
+                </button>
+
+                <button
+                  className="action-card group"
+                  onClick={() => setShowGroupSetup(true)}
+                >
+                  <div className="action-card-top">
+                    <span className="action-icon group">
+                      <Users size={19} strokeWidth={1.8} />
+                    </span>
+                    <ArrowRight size={16} className="action-arrow" />
+                  </div>
+                  <span className="action-title">Create Chat Group</span>
+                  <span className="action-desc">
+                    Launch a serverless P2P group room and invite multiple peers with custom
+                    options.
+                  </span>
+                </button>
+
+                <button className="action-card" onClick={handleOpenJoinScreen}>
+                  <div className="action-card-top">
+                    <span className="action-icon neutral">
+                      <KeyRound size={19} strokeWidth={1.8} />
+                    </span>
+                    <ArrowRight size={16} className="action-arrow" />
+                  </div>
+                  <span className="action-title">Join Chat / Group</span>
+                  <span className="action-desc">
+                    Paste a <code>ghostmeet://</code> invite code or SDP token to enter an active
+                    chat.
+                  </span>
+                </button>
+
+                <button className="action-card loopback" onClick={handleStartSoloLoopback}>
+                  <div className="action-card-top">
+                    <span className="action-icon loopback">
+                      <Repeat size={19} strokeWidth={1.8} />
+                    </span>
+                    <ArrowRight size={16} className="action-arrow" />
+                  </div>
+                  <span className="action-title">Test Solo Loopback</span>
+                  <span className="action-desc">
+                    Enter text chat immediately and test Voice Call, Video Call &amp; Ollama AI
+                    solo.
+                  </span>
+                </button>
+              </div>
+            )}
 
             <section className="lan-card">
               <div className="lan-header">
-                <div>
-                  <h3>Offline LAN Discovery (Same Wi-Fi)</h3>
-                  <p className="muted">
-                    Zero-internet mDNS + WebSocket signaling — click Connect with zero copy-paste.
-                  </p>
+                <div className="lan-title-wrap">
+                  <span className="icon-pill emerald">
+                    <Wifi size={15} />
+                  </span>
+                  <div>
+                    <h3>Offline LAN Discovery (Same Wi-Fi)</h3>
+                    <p className="muted">
+                      Zero-internet mDNS + WebSocket — click Start Chat with zero copy-paste.
+                    </p>
+                  </div>
                 </div>
                 {localLanInfo && (
                   <span className="lan-self">
-                    {localLanInfo.name} ({localLanInfo.ip}:{localLanInfo.ws_port})
+                    {localLanInfo.name} · {localLanInfo.ip}:{localLanInfo.ws_port}
                   </span>
                 )}
               </div>
 
               {lanPeers.length === 0 ? (
-                <p className="lan-empty">Scanning local Wi-Fi for nearby GhostMeet peers...</p>
+                <p className="lan-empty">
+                  <span className="pulse-dot" />
+                  Scanning local Wi-Fi for nearby GhostMeet peers...
+                </p>
               ) : (
                 <ul className="lan-list">
                   {lanPeers.map((peer) => (
@@ -1443,11 +2277,9 @@ export default function App() {
                           {peer.ip}:{peer.ws_port}
                         </span>
                       </div>
-                      <button
-                        className="btn-primary"
-                        onClick={() => handleConnectLanPeer(peer)}
-                      >
-                        Connect
+                      <button className="btn-primary" onClick={() => handleInviteLanPeer(peer)}>
+                        <span>Start Chat</span>
+                        <ArrowRight size={14} />
                       </button>
                     </li>
                   ))}
@@ -1458,120 +2290,24 @@ export default function App() {
         </main>
       )}
 
-      {/* HOST WAITING SCREEN WITH 60-SECOND COUNTDOWN RING */}
-      {view === "hosting" && (
-        <main className="center-stage">
-          <div className="panel">
-            <div className="panel-header">
-              <div>
-                <h2>Ephemeral Invite Ready</h2>
-                <p className="muted">
-                  Share this single-use token. Listener locks immediately once your peer joins.
-                </p>
-              </div>
-
-              <div className={`countdown-ring ${countdownSeverity}`}>
-                <svg viewBox="0 0 88 88" className="ring-svg">
-                  <circle className="ring-track" cx="44" cy="44" r={RING_RADIUS} />
-                  <circle
-                    className="ring-progress"
-                    cx="44"
-                    cy="44"
-                    r={RING_RADIUS}
-                    strokeDasharray={RING_CIRCUMFERENCE}
-                    strokeDashoffset={ringOffset}
-                  />
-                </svg>
-                <span className="ring-text">{formatTimer(secondsLeft)}</span>
-              </div>
-            </div>
-
-            <div className="code-box">
-              <span className="invite-code">{inviteCode || "ghostmeet://GM-....-...."}</span>
-              <button className="btn-primary" onClick={handleCopyCode} disabled={!inviteCode}>
-                {copiedCode ? "Copied!" : "Copy Code"}
-              </button>
-            </div>
-
-            <p className="status-line">{p2pStatus}</p>
-
-            <details
-              className="fallback-box"
-              open={showManualFallback}
-              onToggle={(e) => setShowManualFallback((e.target as HTMLDetailsElement).open)}
-            >
-              <summary>Strict NAT? Manual SDP Fallback</summary>
-              <div className="fallback-body">
-                <label>1. Copy your Offer SDP &amp; send to peer:</label>
-                <div className="inline-row">
-                  <textarea readOnly value={manualOfferToken} placeholder="Generating offer..." />
-                  <button
-                    className="btn-secondary"
-                    onClick={() => handleCopyManualToken(manualOfferToken)}
-                    disabled={!manualOfferToken}
-                  >
-                    {copiedManual ? "Copied" : "Copy Offer"}
-                  </button>
-                </div>
-
-                <label>2. Paste Guest&apos;s Answer SDP:</label>
-                <textarea
-                  value={manualAnswerToken}
-                  onChange={(e) => setManualAnswerToken(e.target.value)}
-                  placeholder="Paste answer token from guest..."
-                />
-                <button
-                  className="btn-primary"
-                  onClick={handleHostApplyManualAnswer}
-                  disabled={!manualAnswerToken.trim()}
-                >
-                  Complete Handshake
-                </button>
-              </div>
-            </details>
-
-            <div className="panel-footer">
-              <button
-                className="btn-ghost"
-                onClick={() => burnAndReset(false, "Invite destroyed and wiped from RAM.")}
-              >
-                Cancel &amp; Destroy Code
-              </button>
-            </div>
-          </div>
-        </main>
-      )}
-
-      {/* CODE EXPIRED SCREEN */}
-      {view === "expired" && (
-        <main className="center-stage">
-          <div className="panel expired-panel">
-            <span className="expired-tag">00:00 • CODE EXPIRED</span>
-            <h2>Code Expired</h2>
-            <p className="muted">
-              No peer completed the handshake within 60 seconds. The temporary P2P listener
-              has been destroyed and the invite token is permanently purged from RAM.
-            </p>
-            <div className="panel-actions">
-              <button className="btn-primary" onClick={() => startHostingWithCode()}>
-                Generate New 1-Min Code
-              </button>
-              <button className="btn-ghost" onClick={() => burnAndReset(false)}>
-                Back to Home
-              </button>
-            </div>
-          </div>
-        </main>
-      )}
-
-      {/* GUEST JOIN SCREEN */}
+      {/* JOIN SCREEN */}
       {view === "joining" && (
         <main className="center-stage">
           <div className="panel">
-            <h2>Enter Invite Code</h2>
-            <p className="muted">
-              Paste the 60-second token from the host to start a direct DTLS-SRTP WebRTC call.
-            </p>
+            <div className="modal-header">
+              <div className="modal-title-row">
+                <span className="icon-pill blue">
+                  <KeyRound size={17} />
+                </span>
+                <div>
+                  <h2>Join Chat or Group</h2>
+                  <p className="muted">
+                    Paste the ephemeral invite code from your host to join the encrypted text
+                    chat.
+                  </p>
+                </div>
+              </div>
+            </div>
 
             <form className="join-form" onSubmit={handleJoinWithCode}>
               <input
@@ -1584,18 +2320,22 @@ export default function App() {
                 disabled={isBusy}
               />
               <button className="btn-primary" type="submit" disabled={isBusy}>
-                {isBusy ? "Connecting..." : "Join with Code"}
+                <span>{isBusy ? "Joining..." : "Join Chat"}</span>
+                <ArrowRight size={15} />
               </button>
             </form>
 
-            <p className="status-line">{p2pStatus}</p>
+            <p className="status-line">{joinStatus}</p>
 
             <details
               className="fallback-box"
               open={showManualFallback}
               onToggle={(e) => setShowManualFallback((e.target as HTMLDetailsElement).open)}
             >
-              <summary>Strict NAT? Manual SDP Fallback</summary>
+              <summary>
+                <ChevronDown size={15} />
+                <span>Strict NAT? Manual SDP Fallback</span>
+              </summary>
               <div className="fallback-body">
                 <label>1. Paste Host&apos;s Offer SDP:</label>
                 <textarea
@@ -1620,9 +2360,14 @@ export default function App() {
                       <button
                         className="btn-secondary"
                         type="button"
-                        onClick={() => handleCopyManualToken(manualAnswerToken)}
+                        onClick={() => {
+                          navigator.clipboard.writeText(manualAnswerToken).catch(() => {});
+                          setCopiedManual(true);
+                          window.setTimeout(() => setCopiedManual(false), 1600);
+                        }}
                       >
-                        {copiedManual ? "Copied" : "Copy Answer"}
+                        {copiedManual ? <Check size={14} /> : <Copy size={14} />}
+                        <span>{copiedManual ? "Copied" : "Copy Answer"}</span>
                       </button>
                     </div>
                   </>
@@ -1632,240 +2377,644 @@ export default function App() {
 
             <div className="panel-footer">
               <button className="btn-ghost" onClick={() => burnAndReset(false)}>
-                Back to Home
+                <ArrowLeft size={15} />
+                <span>Back to Home</span>
               </button>
             </div>
           </div>
         </main>
       )}
 
-      {/* IN-CALL SCREEN */}
-      {view === "in-call" && (
-        <main className="call-layout">
-          <div className="call-stage">
-            <div className="video-surface">
-              <video ref={remoteVideoRef} className="remote-video" autoPlay playsInline />
-              {!hasRemoteVideo && (
-                <div className="video-placeholder">
-                  <span>
-                    {transport === "loopback"
-                      ? "Loopback Active (No camera detected — audio/chat/AI ready)"
-                      : "Peer connected (Audio / Data only)"}
-                  </span>
-                </div>
-              )}
-
-              <div className="pip-container">
-                <video ref={localVideoRef} className="local-video" autoPlay playsInline muted />
-                <span className="pip-label">
-                  {isScreenSharing ? "Screen Share" : isCamOff ? "Camera Off" : "You"}
+      {/* CHAT-FIRST WORKSPACE */}
+      {view === "chat" && (
+        <main className="chat-workspace">
+          <div className="chat-main">
+            <div className="room-header">
+              <div className="room-title-group">
+                <h2>{roomName}</h2>
+                <span className="room-pill">
+                  {transport === "loopback"
+                    ? "Solo Loopback"
+                    : isGroup
+                      ? `Group • ${peerSummaries.length + 1} members`
+                      : peerSummaries.length > 0
+                        ? "1-on-1 Connected"
+                        : "Waiting for peer"}
                 </span>
               </div>
+
+              <div className="room-actions">
+                {callMode === "chat" ? (
+                  <>
+                    <button
+                      className="btn-call voice"
+                      onClick={() => startOrSwitchCall("audio")}
+                      disabled={peerSummaries.length === 0}
+                      title="Start Voice Call with connected peers"
+                    >
+                      <Phone size={15} strokeWidth={1.9} />
+                      <span>Voice Call</span>
+                    </button>
+                    <button
+                      className="btn-call video"
+                      onClick={() => startOrSwitchCall("video")}
+                      disabled={peerSummaries.length === 0}
+                      title="Start Video Call with connected peers"
+                    >
+                      <Video size={15} strokeWidth={1.9} />
+                      <span>Video Call</span>
+                    </button>
+                  </>
+                ) : (
+                  <button className="btn-burn-subtle" onClick={leaveCallToTextOnly}>
+                    <PhoneOff size={15} strokeWidth={1.9} />
+                    <span>Leave Call</span>
+                  </button>
+                )}
+
+                {canInvitePeers && (
+                  <button
+                    className="btn-secondary"
+                    onClick={() => {
+                      setShowInviteModal(true);
+                      if (!pendingInviteRef.current) {
+                        generateFreshInvite(inviteOptionsRef.current).catch(() => {});
+                      }
+                    }}
+                  >
+                    <UserPlus size={15} strokeWidth={1.8} />
+                    <span>Invite</span>
+                  </button>
+                )}
+
+                <button
+                  className={`dock-btn ${showNotesDrawer ? "active" : ""}`}
+                  onClick={() => setShowNotesDrawer((v) => !v)}
+                >
+                  <Sparkles size={15} strokeWidth={1.8} />
+                  <span>AI Notes</span>
+                </button>
+              </div>
             </div>
 
-            <div className="control-dock">
-              <button className={`dock-btn ${isMicMuted ? "off" : ""}`} onClick={toggleMic}>
-                {isMicMuted ? "Mic Off" : "Mic On"}
-              </button>
+            <div className="participants-bar">
+              <span className="participant-chip me">
+                <span
+                  className={`status-dot ${callMode === "chat" ? "emerald" : "blue"}`}
+                />
+                <span>
+                  {displayName} (You •{" "}
+                  {callMode === "video" ? "Video" : callMode === "audio" ? "Voice" : "Text"})
+                </span>
+              </span>
+              {peerSummaries.map((peer) => (
+                <span key={peer.peerId} className="participant-chip">
+                  <span
+                    className={`status-dot ${
+                      peer.hasVideo || peer.callMode !== "chat" ? "blue" : "emerald"
+                    }`}
+                  />
+                  <span>
+                    {peer.name} •{" "}
+                    {peer.hasVideo || peer.callMode === "video"
+                      ? "Video"
+                      : peer.callMode === "audio"
+                        ? "Voice"
+                        : "Text"}
+                  </span>
+                </span>
+              ))}
+              {peerSummaries.length === 0 && transport !== "loopback" && (
+                <span className="muted-inline">
+                  Waiting for someone to accept your invite...
+                </span>
+              )}
+            </div>
 
-              <button className={`dock-btn ${isCamOff ? "off" : ""}`} onClick={toggleCamera}>
-                {isCamOff ? "Camera Off" : "Camera On"}
-              </button>
+            {incomingCallAlert && callMode === "chat" && (
+              <div className="incoming-call-banner">
+                <div className="incoming-call-info">
+                  <span className="icon-pill blue">
+                    <PhoneIncoming size={16} />
+                  </span>
+                  <span>
+                    <strong>{incomingCallAlert.fromName}</strong> started a{" "}
+                    {incomingCallAlert.mode === "video" ? "Video" : "Voice"} Call
+                  </span>
+                </div>
+                <div className="incoming-call-actions">
+                  <button
+                    className="btn-call video"
+                    onClick={() => startOrSwitchCall("video")}
+                  >
+                    <Video size={14} />
+                    <span>Join Video</span>
+                  </button>
+                  <button
+                    className="btn-call voice"
+                    onClick={() => startOrSwitchCall("audio")}
+                  >
+                    <Phone size={14} />
+                    <span>Join Voice</span>
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => setIncomingCallAlert(null)}
+                  >
+                    Stay in Text
+                  </button>
+                </div>
+              </div>
+            )}
 
-              <button
-                className={`dock-btn ${isScreenSharing ? "active" : ""}`}
-                onClick={toggleScreenShare}
-              >
-                {isScreenSharing ? "Stop Share" : "Share Screen"}
-              </button>
+            {callMode !== "chat" && (
+              <section className="call-stage-panel">
+                <div className="call-grid">
+                  <VideoTile
+                    stream={localStreamState}
+                    label={`${displayName} (You)`}
+                    isMuted
+                    isVideoActive={
+                      isScreenSharing ||
+                      (!isCamOff && Boolean(localStreamState?.getVideoTracks().length))
+                    }
+                    badge={
+                      isScreenSharing
+                        ? "Screen"
+                        : callMode === "audio"
+                          ? "Voice"
+                          : isCamOff
+                            ? "Cam Off"
+                            : "HD"
+                    }
+                    isLocal
+                  />
 
-              <button
-                className={`dock-btn ${captionsOn ? "active" : ""}`}
-                onClick={toggleCaptions}
-              >
-                {captionsOn ? "Captions On" : "Captions"}
-              </button>
+                  {peerSummaries.map((peer) => (
+                    <VideoTile
+                      key={peer.peerId}
+                      stream={peer.remoteStream}
+                      label={peer.name}
+                      isVideoActive={peer.hasVideo}
+                      badge={peer.hasVideo ? "Live" : peer.callMode === "audio" ? "Voice" : "Audio"}
+                    />
+                  ))}
+                </div>
 
-              <button
-                className={`dock-btn ${isDrawerOpen && drawerTab === "chat" ? "active" : ""}`}
-                onClick={() => {
-                  if (isDrawerOpen && drawerTab === "chat") {
-                    setIsDrawerOpen(false);
-                  } else {
-                    setDrawerTab("chat");
-                    setIsDrawerOpen(true);
-                  }
-                }}
-              >
-                Chat {unreadCount > 0 ? `(${unreadCount})` : ""}
-              </button>
+                <div className="control-dock">
+                  <button
+                    className={`dock-btn ${isMicMuted ? "off" : ""}`}
+                    onClick={toggleMic}
+                    aria-label={isMicMuted ? "Unmute microphone" : "Mute microphone"}
+                  >
+                    {isMicMuted ? <MicOff size={15} /> : <Mic size={15} />}
+                    <span>{isMicMuted ? "Mic Off" : "Mic On"}</span>
+                  </button>
+                  <button
+                    className={`dock-btn ${isCamOff ? "off" : ""}`}
+                    onClick={toggleCamera}
+                    aria-label={callMode === "audio" ? "Enable camera" : "Toggle camera"}
+                  >
+                    {isCamOff ? <VideoOff size={15} /> : <Video size={15} />}
+                    <span>
+                      {callMode === "audio"
+                        ? "Enable Camera"
+                        : isCamOff
+                          ? "Camera Off"
+                          : "Camera On"}
+                    </span>
+                  </button>
+                  <button
+                    className={`dock-btn ${isScreenSharing ? "active" : ""}`}
+                    onClick={toggleScreenShare}
+                    aria-label="Toggle screen sharing"
+                  >
+                    <MonitorUp size={15} />
+                    <span>{isScreenSharing ? "Stop Share" : "Share Screen"}</span>
+                  </button>
+                  <button
+                    className={`dock-btn ${captionsOn ? "active" : ""}`}
+                    onClick={toggleCaptions}
+                    aria-label="Toggle live captions"
+                  >
+                    <Captions size={15} />
+                    <span>{captionsOn ? "Captions On" : "Captions"}</span>
+                  </button>
+                  <button className="btn-burn-subtle" onClick={leaveCallToTextOnly}>
+                    <PhoneOff size={15} />
+                    <span>Leave Call</span>
+                  </button>
+                </div>
+              </section>
+            )}
 
-              <button
-                className={`dock-btn ${isDrawerOpen && drawerTab === "notes" ? "active" : ""}`}
-                onClick={() => {
-                  if (isDrawerOpen && drawerTab === "notes") {
-                    setIsDrawerOpen(false);
-                  } else {
-                    setDrawerTab("notes");
-                    setIsDrawerOpen(true);
-                  }
-                }}
-              >
-                AI Notes
-              </button>
+            <div className="chat-feed">
+              {messages.length === 0 ? (
+                <div className="chat-empty-card">
+                  <span className="icon-pill emerald">
+                    <ShieldCheck size={18} />
+                  </span>
+                  <p>
+                    All messages travel point-to-point over encrypted WebRTC DataChannels
+                    (RAM-only) and burn permanently on <strong>End &amp; Wipe</strong>.
+                  </p>
+                </div>
+              ) : (
+                messages.map((msg) => (
+                  <div key={msg.id} className={`chat-bubble ${msg.sender}`}>
+                    {msg.sender !== "system" && (
+                      <span className="chat-sender">{msg.senderName}</span>
+                    )}
+                    <p>{msg.text}</p>
+                    {msg.sender !== "system" && (
+                      <span className="chat-time">
+                        {new Date(msg.ts).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                    )}
+                  </div>
+                ))
+              )}
+              <div ref={chatEndRef} />
+            </div>
 
-              <button
-                className="btn-burn"
-                onClick={() =>
-                  burnAndReset(true, "Session ended & wiped. No trace remains in RAM or disk.")
+            <form className="chat-composer" onSubmit={handleSendChat}>
+              <input
+                type="text"
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={
+                  peerSummaries.length > 0
+                    ? `Message ${roomName} (RAM-only P2P)...`
+                    : "Invite a peer first to start chatting..."
                 }
+                disabled={peerSummaries.length === 0}
+              />
+              <button
+                className="btn-primary"
+                type="submit"
+                disabled={peerSummaries.length === 0 || !chatInput.trim()}
+                aria-label="Send message"
               >
-                End &amp; Wipe
+                <Send size={15} />
+                <span>Send</span>
               </button>
-            </div>
+            </form>
           </div>
 
-          {isDrawerOpen && (
+          {showNotesDrawer && (
             <aside className="side-drawer">
-              <div className="drawer-tabs">
+              <div className="drawer-header">
+                <div className="modal-title-row">
+                  <Sparkles size={15} />
+                  <h3>AI Notes (Local Ollama)</h3>
+                </div>
+                <span className="ram-pill">RAM-Only</span>
+              </div>
+
+              <div className="notes-controls">
+                <label htmlFor="ollama-model">Local Ollama Model (localhost:11434)</label>
+                <div className="inline-row">
+                  <select
+                    id="ollama-model"
+                    className="model-select"
+                    value={selectedModel}
+                    onChange={(e) => setSelectedModel(e.target.value)}
+                  >
+                    {ollamaModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    aria-label="Refresh Ollama models"
+                    onClick={() => {
+                      invoke<string[]>("list_ollama_models")
+                        .then((models) => {
+                          if (models.length > 0) setOllamaModels(models);
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                </div>
+                <p className="caption-hint">{captionStatus}</p>
+              </div>
+
+              <div className="transcript-list">
+                {transcript.length === 0 ? (
+                  <p className="chat-empty">
+                    Turn on Captions during a call or add manual notes below. All notes live in
+                    RAM.
+                  </p>
+                ) : (
+                  transcript.map((item) => (
+                    <div key={item.id} className="transcript-line">
+                      <strong>{item.speaker}:</strong> <span>{item.text}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form className="note-input-row" onSubmit={handleAddManualNote}>
+                <input
+                  type="text"
+                  value={noteInput}
+                  onChange={(e) => setNoteInput(e.target.value)}
+                  placeholder="Add RAM-only note..."
+                />
                 <button
-                  className={`tab-btn ${drawerTab === "chat" ? "active" : ""}`}
-                  onClick={() => setDrawerTab("chat")}
+                  className="btn-secondary"
+                  type="submit"
+                  aria-label="Add manual note"
                 >
-                  Ephemeral Chat
+                  <Plus size={14} />
+                  <span>Add</span>
+                </button>
+              </form>
+
+              <div className="ollama-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handleSummarizeOllama}
+                  disabled={isSummarizing}
+                >
+                  <Sparkles size={15} />
+                  <span>{isSummarizing ? "Summarizing..." : "AI Summarize (Local Ollama)"}</span>
                 </button>
                 <button
-                  className={`tab-btn ${drawerTab === "notes" ? "active" : ""}`}
-                  onClick={() => setDrawerTab("notes")}
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleSaveMarkdownBeforeWipe}
+                  disabled={transcript.length === 0 && !aiSummary}
                 >
-                  AI Notes (Ollama)
+                  {savedNotice ? <Check size={14} /> : <Download size={14} />}
+                  <span>{savedNotice ? "Saved .md!" : "Save .md Before Wipe"}</span>
                 </button>
               </div>
 
-              {drawerTab === "chat" ? (
-                <>
-                  <div className="drawer-subhead">
-                    <span className="ram-pill">RAM-Only • Zero Disk</span>
-                  </div>
-                  <div className="chat-messages">
-                    {messages.length === 0 ? (
-                      <p className="chat-empty">
-                        Messages travel directly over encrypted WebRTC DataChannel and vanish
-                        when this call ends.
-                      </p>
-                    ) : (
-                      messages.map((msg) => (
-                        <div key={msg.id} className={`chat-bubble ${msg.sender}`}>
-                          <p>{msg.text}</p>
-                          <span className="chat-time">
-                            {new Date(msg.ts).toLocaleTimeString([], {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                  <form className="chat-input-row" onSubmit={handleSendChat}>
-                    <input
-                      type="text"
-                      value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      placeholder="Type ephemeral message..."
-                    />
-                    <button className="btn-primary" type="submit">
-                      Send
-                    </button>
-                  </form>
-                </>
-              ) : (
-                <div className="notes-pane">
-                  <div className="notes-controls">
-                    <label>Local Ollama Model (`localhost:11434`):</label>
-                    <div className="inline-row">
-                      <select
-                        className="model-select"
-                        value={selectedModel}
-                        onChange={(e) => setSelectedModel(e.target.value)}
-                      >
-                        {ollamaModels.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => {
-                          invoke<string[]>("list_ollama_models")
-                            .then((models) => {
-                              if (models.length > 0) setOllamaModels(models);
-                            })
-                            .catch(() => {});
-                        }}
-                      >
-                        Refresh
-                      </button>
-                    </div>
-                    <p className="caption-hint">{captionStatus}</p>
-                  </div>
-
-                  <div className="transcript-list">
-                    {transcript.length === 0 ? (
-                      <p className="chat-empty">
-                        Enable Captions or add manual notes below. All transcript lines stay
-                        strictly in RAM.
-                      </p>
-                    ) : (
-                      transcript.map((item) => (
-                        <div key={item.id} className="transcript-line">
-                          <strong>{item.speaker}:</strong> <span>{item.text}</span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  <form className="note-input-row" onSubmit={handleAddManualNote}>
-                    <input
-                      type="text"
-                      value={noteInput}
-                      onChange={(e) => setNoteInput(e.target.value)}
-                      placeholder="Add RAM-only meeting note..."
-                    />
-                    <button className="btn-secondary" type="submit">
-                      Add
-                    </button>
-                  </form>
-
-                  <div className="ollama-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={handleSummarizeOllama}
-                      disabled={isSummarizing}
-                    >
-                      {isSummarizing ? "Summarizing..." : "AI Summarize (Local Ollama)"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={handleSaveMarkdownBeforeWipe}
-                      disabled={transcript.length === 0 && !aiSummary}
-                    >
-                      Save .md Before Wipe
-                    </button>
-                  </div>
-
-                  {aiError && <p className="ai-error">{aiError}</p>}
-
-                  {aiSummary && <pre className="ai-summary-box">{aiSummary}</pre>}
-                </div>
-              )}
+              {aiError && <p className="ai-error">{aiError}</p>}
+              {aiSummary && <pre className="ai-summary-box">{aiSummary}</pre>}
             </aside>
           )}
         </main>
+      )}
+
+      {/* INVITE SOMEONE MODAL WITH OPTIONS */}
+      {showInviteModal && view === "chat" && (
+        <div className="modal-backdrop" onClick={() => setShowInviteModal(false)}>
+          <div
+            className="modal-card invite-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Invite Someone"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div className="modal-title-row">
+                <span className="icon-pill blue">
+                  <UserPlus size={17} />
+                </span>
+                <div>
+                  <h3>Invite Someone to {roomName}</h3>
+                  <p className="muted">
+                    Configure invite options below — codes are single-use and expire
+                    automatically.
+                  </p>
+                </div>
+              </div>
+              <button
+                className="btn-icon"
+                onClick={() => setShowInviteModal(false)}
+                aria-label="Close invite modal"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="invite-options-box">
+              <div className="option-row">
+                <span className="option-label">Code Expiry:</span>
+                <div className="option-pills">
+                  <button
+                    type="button"
+                    className={`pill-btn ${inviteOptions.ttlSecs === 60 ? "active" : ""}`}
+                    onClick={() => {
+                      const next: InviteOptions = { ...inviteOptions, ttlSecs: 60 };
+                      setInviteOptions(next);
+                      generateFreshInvite(next).catch(() => {});
+                    }}
+                  >
+                    60 Seconds (Strict)
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${inviteOptions.ttlSecs === 120 ? "active" : ""}`}
+                    onClick={() => {
+                      const next: InviteOptions = { ...inviteOptions, ttlSecs: 120 };
+                      setInviteOptions(next);
+                      generateFreshInvite(next).catch(() => {});
+                    }}
+                  >
+                    2 Minutes
+                  </button>
+                </div>
+              </div>
+
+              <div className="option-row">
+                <span className="option-label">Peer Entry Mode:</span>
+                <div className="option-pills">
+                  <button
+                    type="button"
+                    className={`pill-btn ${inviteOptions.entryMode === "chat" ? "active" : ""}`}
+                    onClick={() => setInviteOptions((o) => ({ ...o, entryMode: "chat" }))}
+                  >
+                    Text Chat First
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${inviteOptions.entryMode === "call" ? "active" : ""}`}
+                    onClick={() => setInviteOptions((o) => ({ ...o, entryMode: "call" }))}
+                  >
+                    Auto-Join Active Call
+                  </button>
+                </div>
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={inviteOptions.allowPeerInvite}
+                  onChange={(e) =>
+                    setInviteOptions((o) => ({ ...o, allowPeerInvite: e.target.checked }))
+                  }
+                />
+                <span>Allow invited peer to invite others to this chat</span>
+              </label>
+            </div>
+
+            <div className="invite-tabs">
+              <button
+                type="button"
+                className={`tab-btn ${inviteTab === "code" ? "active" : ""}`}
+                onClick={() => setInviteTab("code")}
+              >
+                <KeyRound size={14} />
+                <span>Ephemeral Code</span>
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${inviteTab === "lan" ? "active" : ""}`}
+                onClick={() => setInviteTab("lan")}
+              >
+                <Wifi size={14} />
+                <span>Nearby LAN ({lanPeers.length})</span>
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${inviteTab === "manual" ? "active" : ""}`}
+                onClick={() => setInviteTab("manual")}
+              >
+                <span>Manual SDP</span>
+              </button>
+            </div>
+
+            {inviteTab === "code" && (
+              <div className="invite-tab-body">
+                <div className="panel-header">
+                  <div>
+                    <p className="status-line">{inviteStatus}</p>
+                    {inviteExpired && (
+                      <p className="ai-error">
+                        Previous code expired. Generate a fresh code to invite someone.
+                      </p>
+                    )}
+                  </div>
+                  <div className={`countdown-ring ${countdownSeverity}`}>
+                    <svg viewBox="0 0 88 88" className="ring-svg">
+                      <circle className="ring-track" cx="44" cy="44" r={RING_RADIUS} />
+                      <circle
+                        className="ring-progress"
+                        cx="44"
+                        cy="44"
+                        r={RING_RADIUS}
+                        strokeDasharray={RING_CIRCUMFERENCE}
+                        strokeDashoffset={ringOffset}
+                      />
+                    </svg>
+                    <span className="ring-text">{formatTimer(secondsLeft)}</span>
+                  </div>
+                </div>
+
+                <div className="code-box">
+                  <span className="invite-code">
+                    {inviteExpired ? "EXPIRED" : inviteCode || "ghostmeet://GM-....-...."}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!inviteCode || inviteExpired}
+                    onClick={() => {
+                      navigator.clipboard.writeText(inviteCode).catch(() => {});
+                      setCopiedCode(true);
+                      window.setTimeout(() => setCopiedCode(false), 1800);
+                    }}
+                  >
+                    {copiedCode ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copiedCode ? "Copied!" : "Copy Code"}</span>
+                  </button>
+                </div>
+
+                <div className="panel-footer">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => generateFreshInvite(inviteOptions)}
+                  >
+                    <RefreshCw size={14} />
+                    <span>Generate Fresh Code</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inviteTab === "lan" && (
+              <div className="invite-tab-body">
+                {lanPeers.length === 0 ? (
+                  <p className="lan-empty">
+                    No nearby GhostMeet peers found on Wi-Fi yet. Keep both apps open on the
+                    same LAN.
+                  </p>
+                ) : (
+                  <ul className="lan-list">
+                    {lanPeers.map((peer) => (
+                      <li key={peer.id} className="lan-item">
+                        <div>
+                          <strong>{peer.name}</strong>
+                          <span className="lan-addr">
+                            {peer.ip}:{peer.ws_port}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() => handleInviteLanPeer(peer)}
+                        >
+                          <span>Invite to Chat</span>
+                          <ArrowRight size={14} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {inviteTab === "manual" && (
+              <div className="invite-tab-body fallback-body">
+                <label>1. Copy Offer SDP &amp; send to peer:</label>
+                <div className="inline-row">
+                  <textarea readOnly value={manualOfferToken} placeholder="Generating offer..." />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!manualOfferToken}
+                    onClick={() => {
+                      navigator.clipboard.writeText(manualOfferToken).catch(() => {});
+                      setCopiedManual(true);
+                      window.setTimeout(() => setCopiedManual(false), 1600);
+                    }}
+                  >
+                    {copiedManual ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copiedManual ? "Copied" : "Copy Offer"}</span>
+                  </button>
+                </div>
+
+                <label>2. Paste Guest&apos;s Answer SDP:</label>
+                <textarea
+                  value={manualAnswerToken}
+                  onChange={(e) => setManualAnswerToken(e.target.value)}
+                  placeholder="Paste answer token from peer..."
+                />
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!manualAnswerToken.trim()}
+                  onClick={handleHostApplyManualAnswer}
+                >
+                  Connect Peer
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

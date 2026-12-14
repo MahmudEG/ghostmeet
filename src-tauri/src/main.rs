@@ -20,8 +20,9 @@ fn start_host_session(
     state: State<'_, Arc<state::AppState>>,
     code: String,
     offer_sdp: String,
+    ttl_secs: Option<u64>,
 ) -> Result<(), String> {
-    p2p::start_host_session(app, state.inner().clone(), code, offer_sdp)
+    p2p::start_host_session(app, state.inner().clone(), code, offer_sdp, ttl_secs)
 }
 
 #[tauri::command]

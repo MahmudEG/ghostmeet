@@ -303,12 +303,14 @@ pub fn start_host_session(
     app_state: Arc<AppState>,
     code: String,
     offer_sdp: String,
+    ttl_secs: Option<u64>,
 ) -> Result<(), String> {
     let normalized = normalize_code(&code);
     if normalized.is_empty() {
         return Err("Invite code cannot be empty".into());
     }
 
+    let ttl = ttl_secs.unwrap_or(INVITE_TTL_SECS).clamp(30, 300);
     let encrypted_offer = encrypt_sdp(&normalized, &offer_sdp)?;
     let _offer_zeroize = Zeroizing::new(offer_sdp);
 
@@ -329,7 +331,7 @@ pub fn start_host_session(
     }
 
     let full_token = format!("ghostmeet://{}", normalized);
-    app_state.set_invite_countdown(true, INVITE_TTL_SECS, Some(&full_token));
+    app_state.set_invite_countdown(true, ttl, Some(&full_token));
 
     let active_ref = app_state.p2p.active.clone();
     let code_secret = Zeroizing::new(normalized);
@@ -345,7 +347,7 @@ pub fn start_host_session(
             }
         };
 
-        let _ = app.emit("invite-tick", INVITE_TTL_SECS);
+        let _ = app.emit("invite-tick", ttl);
         let _ = app.emit(
             "p2p-status",
             "Ephemeral P2P listener active (IPv6 prioritized). Waiting for peer...",
@@ -381,7 +383,7 @@ pub fn start_host_session(
 
                 _ = tick_interval.tick() => {
                     let elapsed = start_time.elapsed().as_secs();
-                    if elapsed >= INVITE_TTL_SECS {
+                    if elapsed >= ttl {
                         clear_if_matching(&active_ref, session_id);
                         app_state.set_invite_countdown(false, 0, None);
                         let _ = app.emit("invite-tick", 0u64);
@@ -390,7 +392,7 @@ pub fn start_host_session(
                         break;
                     }
 
-                    let remaining = INVITE_TTL_SECS - elapsed;
+                    let remaining = ttl - elapsed;
                     app_state.set_invite_countdown(true, remaining, None);
                     let _ = app.emit("invite-tick", remaining);
 
@@ -533,7 +535,7 @@ pub fn start_guest_session(
                 }
 
                 _ = poll_interval.tick() => {
-                    if start_time.elapsed().as_secs() >= INVITE_TTL_SECS {
+                    if start_time.elapsed().as_secs() >= 120 {
                         clear_if_matching(&active_ref, session_id);
                         let _ = app.emit(
                             "p2p-status",
