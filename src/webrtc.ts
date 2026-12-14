@@ -51,6 +51,7 @@ export type GhostChannelMessage =
   | { type: "caption"; speaker: string; text: string; ts: number }
   | { type: "call-state"; peerId: string; name: string; mode: CallMode }
   | { type: "renegotiate"; from: string; sdp: RTCSessionDescriptionInit }
+  | { type: "ice"; from: string; candidate: RTCIceCandidateInit }
   | { type: "burn"; from: string; fromName: string };
 
 export interface ChatMessage {
@@ -119,7 +120,7 @@ export function prioritizeIpv6Sdp(sdp: string): string {
 
 export function waitForIceGathering(
   pc: RTCPeerConnection,
-  timeoutMs = 4000
+  timeoutMs = 1800
 ): Promise<RTCSessionDescriptionInit> {
   return new Promise((resolve, reject) => {
     const finalize = () => {
@@ -140,10 +141,15 @@ export function waitForIceGathering(
     }
 
     let settled = false;
+    let srflxTimer: number | null = null;
     const done = () => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
+      if (srflxTimer !== null) {
+        window.clearTimeout(srflxTimer);
+        srflxTimer = null;
+      }
       pc.removeEventListener("icegatheringstatechange", onStateChange);
       pc.removeEventListener("icecandidate", onCandidate);
       finalize();
@@ -160,6 +166,15 @@ export function waitForIceGathering(
     const onCandidate = (event: RTCPeerConnectionIceEvent) => {
       if (!event.candidate && pc.localDescription) {
         done();
+        return;
+      }
+      if (
+        event.candidate &&
+        srflxTimer === null &&
+        (event.candidate.type === "srflx" ||
+          event.candidate.candidate.includes(" typ srflx "))
+      ) {
+        srflxTimer = window.setTimeout(done, 350);
       }
     };
 

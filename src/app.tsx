@@ -109,6 +109,8 @@ interface PeerLink {
   transport: TransportMode;
   pendingIce: RTCIceCandidateInit[];
   ws: WebSocket | null;
+  hasOpened: boolean;
+  disconnectTimer: number | null;
 }
 
 interface PendingInvite {
@@ -263,6 +265,7 @@ export default function App() {
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [reconnectingPeer, setReconnectingPeer] = useState<string | null>(null);
 
   // Refs for fresh async access
   const peersRef = useRef<Map<string, PeerLink>>(new Map());
@@ -301,7 +304,12 @@ export default function App() {
     transportRef.current = transport;
   }, [transport]);
   useEffect(() => {
-    displayNameRef.current = displayName.trim() || "Ghost";
+    const resolved = displayName.trim() || "Ghost";
+    displayNameRef.current = resolved;
+    const timer = window.setTimeout(() => {
+      invoke("set_lan_display_name", { name: resolved }).catch(() => {});
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [displayName]);
   useEffect(() => {
     roomNameRef.current = roomName;
@@ -503,6 +511,10 @@ export default function App() {
   }, []);
 
   const closePeerLink = useCallback((link: PeerLink) => {
+    if (link.disconnectTimer !== null) {
+      window.clearTimeout(link.disconnectTimer);
+      link.disconnectTimer = null;
+    }
     if (link.ws) {
       try {
         link.ws.close();
@@ -635,6 +647,7 @@ export default function App() {
         setCallMode("chat");
         setCallSeconds(0);
         setIncomingCallAlert(null);
+        setReconnectingPeer(null);
         setIsBusy(false);
         setTransport("none");
         setRoomName("Ephemeral Chat");
@@ -882,6 +895,18 @@ export default function App() {
         transport: linkTransport,
         pendingIce: [],
         ws: null,
+        hasOpened: false,
+        disconnectTimer: null,
+      };
+
+      pc.onicecandidate = (iceEv) => {
+        if (iceEv.candidate && link.dc?.readyState === "open") {
+          sendToLink(link, {
+            type: "ice",
+            from: localPeerIdRef.current,
+            candidate: iceEv.candidate.toJSON(),
+          });
+        }
       };
 
       if (callModeRef.current !== "chat" && localStreamRef.current) {
@@ -915,28 +940,88 @@ export default function App() {
         refreshTrackState();
       };
 
+      const finalizeDrop = (reason: string) => {
+        if (link.disconnectTimer !== null) {
+          window.clearTimeout(link.disconnectTimer);
+          link.disconnectTimer = null;
+        }
+        setReconnectingPeer((prev) => (prev === link.name ? null : prev));
+
+        if (pendingInviteRef.current?.link.id === link.id || joiningLinkRef.current?.id === link.id) {
+          if (joiningLinkRef.current?.id === link.id) {
+            closePeerLink(link);
+            joiningLinkRef.current = null;
+            setIsBusy(false);
+            setJoinStatus("NAT traversal timed out — try Manual SDP Fallback or Rescan LAN.");
+            setShowManualFallback(true);
+          }
+          return;
+        }
+
+        const wasConnected = peersRef.current.has(link.id);
+        if (!wasConnected || !link.hasOpened) return;
+
+        peersRef.current.delete(link.id);
+        closePeerLink(link);
+        syncPeerSummaries();
+
+        if (!isGroupRef.current && peersRef.current.size === 0 && !pendingInviteRef.current) {
+          burnAndReset(false, reason);
+        } else {
+          appendChatMessage("system", "GhostMeet", `${link.name} left the chat.`);
+          syncBackendCallStatus();
+        }
+      };
+
       pc.onconnectionstatechange = () => {
         const state = pc.connectionState;
-        if (state === "failed" || state === "closed" || state === "disconnected") {
-          const wasConnected = peersRef.current.has(link.id);
-          if (!wasConnected) return;
-
-          peersRef.current.delete(link.id);
-          closePeerLink(link);
-          syncPeerSummaries();
-
-          if (!isGroupRef.current && peersRef.current.size === 0 && !pendingInviteRef.current) {
-            burnAndReset(false, `${link.name} disconnected. Chat & keys wiped from RAM.`);
-          } else {
-            appendChatMessage("system", "GhostMeet", `${link.name} left the chat.`);
-            syncBackendCallStatus();
+        if (state === "connected") {
+          if (link.disconnectTimer !== null) {
+            window.clearTimeout(link.disconnectTimer);
+            link.disconnectTimer = null;
           }
+          setReconnectingPeer((prev) => (prev === link.name ? null : prev));
+          return;
+        }
+
+        if (state === "disconnected") {
+          if (!link.hasOpened || !peersRef.current.has(link.id)) return;
+          setReconnectingPeer(link.name);
+          try {
+            pc.restartIce();
+          } catch {
+            // Ignore if restartIce is unavailable in this state
+          }
+          if (link.disconnectTimer === null) {
+            link.disconnectTimer = window.setTimeout(() => {
+              link.disconnectTimer = null;
+              if (
+                pc.connectionState === "disconnected" ||
+                pc.connectionState === "failed" ||
+                pc.connectionState === "closed"
+              ) {
+                finalizeDrop(`${link.name} connection timed out. Chat & keys wiped from RAM.`);
+              }
+            }, 12000);
+          }
+          return;
+        }
+
+        if (state === "failed" || state === "closed") {
+          finalizeDrop(`${link.name} disconnected. Chat & keys wiped from RAM.`);
         }
       };
 
       return link;
     },
-    [appendChatMessage, burnAndReset, closePeerLink, syncBackendCallStatus, syncPeerSummaries]
+    [
+      appendChatMessage,
+      burnAndReset,
+      closePeerLink,
+      sendToLink,
+      syncBackendCallStatus,
+      syncPeerSummaries,
+    ]
   );
 
   const attachDataChannelToLink = useCallback(
@@ -944,9 +1029,27 @@ export default function App() {
       link.dc = dc;
 
       dc.onopen = () => {
+        link.hasOpened = true;
+        if (link.disconnectTimer !== null) {
+          window.clearTimeout(link.disconnectTimer);
+          link.disconnectTimer = null;
+        }
+        setReconnectingPeer((prev) => (prev === link.name ? null : prev));
+
         if (!peersRef.current.has(link.id)) {
           peersRef.current.set(link.id, link);
         }
+
+        // Route any subsequent ICE trickles (e.g. voice/video upgrade renegotiation) over DataChannel
+        link.pc.onicecandidate = (iceEv) => {
+          if (iceEv.candidate && link.dc?.readyState === "open") {
+            sendToLink(link, {
+              type: "ice",
+              from: localPeerIdRef.current,
+              candidate: iceEv.candidate.toJSON(),
+            });
+          }
+        };
 
         if (pendingInviteRef.current?.link.id === link.id) {
           const opts = pendingInviteRef.current.options;
@@ -1000,7 +1103,12 @@ export default function App() {
       };
 
       dc.onclose = () => {
-        if (!peersRef.current.has(link.id)) return;
+        if (link.disconnectTimer !== null) {
+          window.clearTimeout(link.disconnectTimer);
+          link.disconnectTimer = null;
+        }
+        setReconnectingPeer((prev) => (prev === link.name ? null : prev));
+        if (!link.hasOpened || !peersRef.current.has(link.id)) return;
         peersRef.current.delete(link.id);
         closePeerLink(link);
         syncPeerSummaries();
@@ -1168,6 +1276,12 @@ export default function App() {
             }
 
             await link.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            while (link.pendingIce.length > 0) {
+              const cand = link.pendingIce.shift();
+              if (cand) {
+                await link.pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+              }
+            }
             if (msg.sdp.type === "offer") {
               const answer = await link.pc.createAnswer();
               await link.pc.setLocalDescription(answer);
@@ -1179,6 +1293,19 @@ export default function App() {
             }
           } catch {
             // Ignore transient renegotiation collision
+          }
+          break;
+        }
+
+        case "ice": {
+          try {
+            if (link.pc.remoteDescription) {
+              await link.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            } else {
+              link.pendingIce.push(msg.candidate);
+            }
+          } catch {
+            // Ignore stale or duplicate trickle ICE candidate
           }
           break;
         }
@@ -1381,6 +1508,15 @@ export default function App() {
     }
   };
 
+  const handleRescanLan = useCallback(async () => {
+    try {
+      const peers = await invoke<LanPeer[]>("rescan_lan");
+      setLanPeers(peers);
+    } catch {
+      // Ignore if LAN discovery is unavailable
+    }
+  }, []);
+
   const handleInviteLanPeer = async (peer: LanPeer) => {
     try {
       setBurnNotice(null);
@@ -1467,8 +1603,16 @@ export default function App() {
       .catch(() => {});
 
     invoke<LocalPeerInfo>("start_lan_discovery")
-      .then((info) => setLocalLanInfo(info))
+      .then((info) => {
+        setLocalLanInfo(info);
+        return invoke<LanPeer[]>("get_lan_peers");
+      })
+      .then((peers) => {
+        if (Array.isArray(peers)) setLanPeers(peers);
+      })
       .catch(() => {});
+
+    invoke("set_lan_display_name", { name: displayNameRef.current }).catch(() => {});
 
     const unlistenMcpReady = listen<McpServerInfo>("mcp-ready", (ev) => {
       setMcpInfo(ev.payload);
@@ -1627,7 +1771,14 @@ export default function App() {
       unlistenStatus.then((fn) => fn());
       unlistenOffer.then((fn) => fn());
       unlistenAnswer.then((fn) => fn());
-      burnAndReset(false);
+      if (
+        peersRef.current.size > 0 ||
+        pendingInviteRef.current !== null ||
+        joiningLinkRef.current !== null ||
+        loopbackRef.current !== null
+      ) {
+        burnAndReset(false);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2251,15 +2402,25 @@ export default function App() {
                   <div>
                     <h3>Offline LAN Discovery (Same Wi-Fi)</h3>
                     <p className="muted">
-                      Zero-internet mDNS + WebSocket — click Start Chat with zero copy-paste.
+                      Zero-internet UDP + mDNS + WebSocket — click Start Chat with zero copy-paste.
                     </p>
                   </div>
                 </div>
-                {localLanInfo && (
-                  <span className="lan-self">
-                    {localLanInfo.name} · {localLanInfo.ip}:{localLanInfo.ws_port}
-                  </span>
-                )}
+                <div className="lan-header-actions">
+                  {localLanInfo && (
+                    <span className="lan-self">
+                      {localLanInfo.name} · {localLanInfo.ip}:{localLanInfo.ws_port}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary btn-rescan"
+                    onClick={handleRescanLan}
+                  >
+                    <RefreshCw size={13} />
+                    <span>Rescan</span>
+                  </button>
+                </div>
               </div>
 
               {lanPeers.length === 0 ? (
@@ -2487,6 +2648,12 @@ export default function App() {
               {peerSummaries.length === 0 && transport !== "loopback" && (
                 <span className="muted-inline">
                   Waiting for someone to accept your invite...
+                </span>
+              )}
+              {reconnectingPeer && (
+                <span className="reconnecting-pill">
+                  <RefreshCw size={12} />
+                  <span>Reconnecting to {reconnectingPeer} (ICE recovery)...</span>
                 </span>
               )}
             </div>
@@ -2947,6 +3114,21 @@ export default function App() {
 
             {inviteTab === "lan" && (
               <div className="invite-tab-body">
+                <div className="lan-tab-bar">
+                  <span className="muted">
+                    {lanPeers.length === 0
+                      ? "Scanning UDP + mDNS on local network..."
+                      : `${lanPeers.length} peer${lanPeers.length === 1 ? "" : "s"} nearby`}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-rescan"
+                    onClick={handleRescanLan}
+                  >
+                    <RefreshCw size={13} />
+                    <span>Rescan Wi-Fi</span>
+                  </button>
+                </div>
                 {lanPeers.length === 0 ? (
                   <p className="lan-empty">
                     No nearby GhostMeet peers found on Wi-Fi yet. Keep both apps open on the

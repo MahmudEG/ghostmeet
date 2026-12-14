@@ -110,7 +110,7 @@ fn handle_jsonrpc(raw: &str, app: Option<&AppHandle>, state: &Arc<AppState>) -> 
                 },
                 "serverInfo": {
                     "name": "ghostmeet-mcp",
-                    "version": "0.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             }),
         )),

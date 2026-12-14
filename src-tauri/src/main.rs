@@ -31,7 +31,7 @@ fn join_with_code(
     state: State<'_, Arc<state::AppState>>,
     code: String,
 ) -> Result<(), String> {
-    p2p::start_guest_session(app, &state.p2p, code)
+    p2p::start_guest_session(app, state.inner().clone(), code)
 }
 
 #[tauri::command]
@@ -55,6 +55,22 @@ async fn start_lan_discovery(
     state: State<'_, Arc<state::AppState>>,
 ) -> Result<lan::LocalPeerInfo, String> {
     state.lan.start_discovery(app).await
+}
+
+#[tauri::command]
+fn get_lan_peers(state: State<'_, Arc<state::AppState>>) -> Vec<lan::LanPeer> {
+    state.lan.get_peers()
+}
+
+#[tauri::command]
+fn rescan_lan(app: AppHandle, state: State<'_, Arc<state::AppState>>) -> Vec<lan::LanPeer> {
+    state.lan.rescan(&app)
+}
+
+#[tauri::command]
+fn set_lan_display_name(state: State<'_, Arc<state::AppState>>, name: String) -> Result<(), String> {
+    state.lan.set_display_name(name);
+    Ok(())
 }
 
 #[tauri::command]
@@ -139,6 +155,9 @@ fn main() {
             let app_handle = app.handle().clone();
             let state_clone = app.state::<Arc<state::AppState>>().inner().clone();
 
+            // Pre-warm Mainline DHT immediately at startup for fast online invites/joins
+            state_clone.p2p.warm_up();
+
             tauri::async_runtime::spawn(async move {
                 if let Ok(port) = mcp::start_http_sse_server(app_handle.clone(), state_clone).await {
                     let info = mcp::McpServerInfo {
@@ -167,6 +186,9 @@ fn main() {
             publish_guest_answer,
             lock_and_close_discovery,
             start_lan_discovery,
+            get_lan_peers,
+            rescan_lan,
+            set_lan_display_name,
             send_ws_signal,
             get_mcp_info,
             sync_call_status,

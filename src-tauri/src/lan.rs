@@ -1,18 +1,29 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use rand::{rngs::OsRng, Rng};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::{mpsc, oneshot},
+};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+const LAN_UDP_PORT: u16 = 5202;
+const LAN_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
+const PEER_STALE_AFTER: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalPeerInfo {
+    pub peer_id: String,
     pub name: String,
     pub ip: String,
     pub ws_port: u16,
@@ -34,25 +45,70 @@ pub struct WsSignalEvent {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum LanPacket {
+    #[serde(rename = "ghostmeet-beacon")]
+    Beacon {
+        peer_id: String,
+        name: String,
+        ws_port: u16,
+    },
+    #[serde(rename = "ghostmeet-probe")]
+    Probe { peer_id: String },
+    #[serde(rename = "code-query")]
+    CodeQuery { hash: String },
+    #[serde(rename = "code-offer")]
+    CodeOffer { hash: String, data: String },
+    #[serde(rename = "code-answer")]
+    CodeAnswer { hash: String, data: String },
+}
+
 pub struct LanState {
-    peer_name: String,
+    peer_id: String,
+    display_name: Arc<Mutex<String>>,
     local_info: Mutex<Option<LocalPeerInfo>>,
     ws_sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    udp_socket: Arc<Mutex<Option<Arc<UdpSocket>>>>,
+    code_offers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    code_offer_waiters: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+    code_answer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
 }
 
 impl LanState {
     pub fn new() -> Self {
-        let suffix: u16 = rand::thread_rng().gen_range(1000..9999);
+        let suffix: u16 = OsRng.gen_range(1000..9999);
+        let peer_id = format!("gm-{}-{}", std::process::id(), OsRng.gen_range(10000..99999));
         Self {
-            peer_name: format!("Ghost-{}", suffix),
+            peer_id,
+            display_name: Arc::new(Mutex::new(format!("Ghost-{}", suffix))),
             local_info: Mutex::new(None),
             ws_sessions: Arc::new(Mutex::new(HashMap::new())),
+            discovered_peers: Arc::new(Mutex::new(HashMap::new())),
+            udp_socket: Arc::new(Mutex::new(None)),
+            code_offers: Arc::new(Mutex::new(HashMap::new())),
+            code_offer_waiters: Arc::new(Mutex::new(HashMap::new())),
+            code_answer_waiters: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_display_name(&self, name: String) {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            *self.display_name.lock().unwrap() = clean.to_string();
+            if let Some(ref mut info) = *self.local_info.lock().unwrap() {
+                info.name = clean.to_string();
+            }
+            self.send_probe_and_beacon();
         }
     }
 
     pub fn clear_sessions(&self) {
-        let mut sessions = self.ws_sessions.lock().unwrap();
-        sessions.clear();
+        self.ws_sessions.lock().unwrap().clear();
+        self.code_offers.lock().unwrap().clear();
+        self.code_offer_waiters.lock().unwrap().clear();
+        self.code_answer_waiters.lock().unwrap().clear();
     }
 
     pub fn send_ws_signal(&self, session_id: &str, message: String) -> Result<(), String> {
@@ -65,16 +121,130 @@ impl LanState {
         }
     }
 
+    pub fn get_peers(&self) -> Vec<LanPeer> {
+        let map = self.discovered_peers.lock().unwrap();
+        let mut peers: Vec<LanPeer> = map
+            .values()
+            .filter(|(_, seen)| seen.elapsed() <= PEER_STALE_AFTER)
+            .map(|(p, _)| p.clone())
+            .collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.ip.cmp(&b.ip)));
+        peers
+    }
+
+    pub fn rescan(&self, app: &AppHandle) -> Vec<LanPeer> {
+        self.send_probe_and_beacon();
+        let peers = self.get_peers();
+        for peer in &peers {
+            let _ = app.emit("lan-peer-found", peer.clone());
+        }
+        peers
+    }
+
+    fn send_probe_and_beacon(&self) {
+        let sock_opt = self.udp_socket.lock().unwrap().clone();
+        let info_opt = self.local_info.lock().unwrap().clone();
+        let name = self.display_name.lock().unwrap().clone();
+        let peer_id = self.peer_id.clone();
+
+        if let (Some(sock), Some(info)) = (sock_opt, info_opt) {
+            tauri::async_runtime::spawn(async move {
+                let probe = serde_json::to_vec(&LanPacket::Probe {
+                    peer_id: peer_id.clone(),
+                })
+                .unwrap_or_default();
+                let beacon = serde_json::to_vec(&LanPacket::Beacon {
+                    peer_id,
+                    name,
+                    ws_port: info.ws_port,
+                })
+                .unwrap_or_default();
+
+                for target in compute_broadcast_targets() {
+                    let _ = sock.send_to(&probe, target).await;
+                    let _ = sock.send_to(&beacon, target).await;
+                }
+            });
+        }
+    }
+
+    pub fn register_code_offer(
+        &self,
+        hash: &str,
+        encrypted_offer: Vec<u8>,
+        answer_tx: oneshot::Sender<Vec<u8>>,
+    ) {
+        self.code_offers
+            .lock()
+            .unwrap()
+            .insert(hash.to_string(), encrypted_offer);
+        self.code_answer_waiters
+            .lock()
+            .unwrap()
+            .insert(hash.to_string(), answer_tx);
+    }
+
+    pub fn clear_code_offer(&self, hash: &str) {
+        self.code_offers.lock().unwrap().remove(hash);
+        self.code_answer_waiters.lock().unwrap().remove(hash);
+    }
+
+    pub async fn query_lan_code(
+        &self,
+        hash: &str,
+        timeout: Duration,
+    ) -> Option<(SocketAddr, Vec<u8>)> {
+        let sock = self.udp_socket.lock().unwrap().clone()?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
+        self.code_offer_waiters
+            .lock()
+            .unwrap()
+            .insert(hash.to_string(), tx);
+
+        let query_bytes = serde_json::to_vec(&LanPacket::CodeQuery {
+            hash: hash.to_string(),
+        })
+        .ok()?;
+
+        for target in compute_broadcast_targets() {
+            let _ = sock.send_to(&query_bytes, target).await;
+        }
+
+        let res = tokio::time::timeout(timeout, rx.recv()).await.ok().flatten();
+        self.code_offer_waiters.lock().unwrap().remove(hash);
+        res
+    }
+
+    pub async fn send_lan_code_answer(
+        &self,
+        host_addr: SocketAddr,
+        hash: &str,
+        encrypted_answer: &[u8],
+    ) {
+        let sock_opt = self.udp_socket.lock().unwrap().clone();
+        if let Some(sock) = sock_opt {
+            if let Ok(bytes) = serde_json::to_vec(&LanPacket::CodeAnswer {
+                hash: hash.to_string(),
+                data: B64.encode(encrypted_answer),
+            }) {
+                let _ = sock.send_to(&bytes, host_addr).await;
+                let _ = sock.send_to(&bytes, SocketAddr::new(host_addr.ip(), LAN_UDP_PORT)).await;
+            }
+        }
+    }
+
     pub async fn start_discovery(&self, app: AppHandle) -> Result<LocalPeerInfo, String> {
         if let Some(existing) = self.local_info.lock().unwrap().clone() {
+            self.rescan(&app);
             return Ok(existing);
         }
 
         let ws_port = start_ws_signaling_server(app.clone(), self.ws_sessions.clone()).await?;
         let local_ip = detect_local_ip();
         let local_ip_str = local_ip.to_string();
-        let instance_name = self.peer_name.clone();
+        let instance_name = self.display_name.lock().unwrap().clone();
         let local_info = LocalPeerInfo {
+            peer_id: self.peer_id.clone(),
             name: instance_name.clone(),
             ip: local_ip_str.clone(),
             ws_port,
@@ -83,90 +253,315 @@ impl LanState {
 
         *self.local_info.lock().unwrap() = Some(local_info.clone());
 
-        let my_name = instance_name;
-        let my_ip = local_ip_str;
-        std::thread::spawn(move || {
-            let mdns = match ServiceDaemon::new() {
-                Ok(d) => d,
-                Err(_) => return,
-            };
-            let service_type = "_ghostmeet._udp.local.";
-            let host_name = format!("{}.local.", my_name);
+        // Engine 1: Fast UDP broadcast + multicast beacon discovery (works reliably across Windows adapters)
+        if let Ok(udp) = bind_lan_udp_socket() {
+            let udp_arc = Arc::new(udp);
+            *self.udp_socket.lock().unwrap() = Some(udp_arc.clone());
 
-            let mut properties = HashMap::new();
-            properties.insert("ws_port".to_string(), ws_port.to_string());
-            properties.insert("name".to_string(), my_name.clone());
-
-            if let Ok(my_service) = ServiceInfo::new(
-                service_type,
-                &my_name,
-                &host_name,
-                &my_ip,
+            spawn_udp_discovery_loop(
+                app.clone(),
+                udp_arc,
+                self.peer_id.clone(),
+                self.display_name.clone(),
                 ws_port,
-                Some(properties),
-            ) {
-                let _ = mdns.register(my_service);
-            }
+                self.discovered_peers.clone(),
+                self.code_offers.clone(),
+                self.code_offer_waiters.clone(),
+                self.code_answer_waiters.clone(),
+            );
+        }
 
-            if let Ok(receiver) = mdns.browse(service_type) {
-                while let Ok(event) = receiver.recv() {
-                    match event {
-                        ServiceEvent::ServiceResolved(info) => {
-                            let fullname = info.get_fullname().to_string();
-                            let peer_name = info
-                                .get_property_val_str("name")
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| {
-                                    fullname
-                                        .split('.')
-                                        .next()
-                                        .unwrap_or(&fullname)
-                                        .to_string()
-                                });
+        // Engine 2: Secondary mDNS discovery feeding the same deduplicated peer map
+        spawn_mdns_listener(
+            app.clone(),
+            self.peer_id.clone(),
+            instance_name,
+            local_ip_str,
+            ws_port,
+            self.discovered_peers.clone(),
+        );
 
-                            if peer_name == my_name {
-                                continue;
-                            }
-
-                            let peer_port = info
-                                .get_property_val_str("ws_port")
-                                .and_then(|p| p.parse::<u16>().ok())
-                                .unwrap_or_else(|| info.get_port());
-
-                            let peer_ip = info
-                                .get_addresses_v4()
-                                .into_iter()
-                                .next()
-                                .map(|ip| ip.to_string())
-                                .or_else(|| {
-                                    info.get_addresses()
-                                        .iter()
-                                        .next()
-                                        .map(|ip| ip.to_string())
-                                });
-
-                            if let Some(ip) = peer_ip {
-                                let peer = LanPeer {
-                                    id: fullname,
-                                    name: peer_name,
-                                    ws_url: format_ws_url(&ip, peer_port),
-                                    ip,
-                                    ws_port: peer_port,
-                                };
-                                let _ = app.emit("lan-peer-found", peer);
-                            }
-                        }
-                        ServiceEvent::ServiceRemoved(_, fullname) => {
-                            let _ = app.emit("lan-peer-removed", fullname);
-                        }
-                        _ => {}
+        // Reaper task: removes stale peers cleanly after 8s without mDNS TTL flicker
+        let peers_for_reaper = self.discovered_peers.clone();
+        let app_for_reaper = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                let removed_ids: Vec<String> = {
+                    let mut map = peers_for_reaper.lock().unwrap();
+                    let stale: Vec<String> = map
+                        .iter()
+                        .filter(|(_, (_, seen))| seen.elapsed() > PEER_STALE_AFTER)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in &stale {
+                        map.remove(key);
                     }
+                    stale
+                };
+                for id in removed_ids {
+                    let _ = app_for_reaper.emit("lan-peer-removed", id);
                 }
             }
         });
 
         Ok(local_info)
     }
+}
+
+fn bind_lan_udp_socket() -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_broadcast(true)?;
+    socket.set_nonblocking(true)?;
+
+    let primary_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, LAN_UDP_PORT));
+    if socket.bind(&primary_addr.into()).is_err() {
+        let fallback_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        socket.bind(&fallback_addr.into())?;
+    }
+
+    let std_sock: std::net::UdpSocket = socket.into();
+    let _ = std_sock.join_multicast_v4(&LAN_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED);
+    UdpSocket::from_std(std_sock)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_udp_discovery_loop(
+    app: AppHandle,
+    sock: Arc<UdpSocket>,
+    my_peer_id: String,
+    display_name: Arc<Mutex<String>>,
+    ws_port: u16,
+    discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    code_offers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    code_offer_waiters: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+    code_answer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<u8>>>>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut buf = [0u8; 8192];
+        let mut beacon_interval = tokio::time::interval(Duration::from_millis(1500));
+
+        // Immediate initial probe + beacon on startup
+        let probe_bytes = serde_json::to_vec(&LanPacket::Probe {
+            peer_id: my_peer_id.clone(),
+        })
+        .unwrap_or_default();
+        for target in compute_broadcast_targets() {
+            let _ = sock.send_to(&probe_bytes, target).await;
+        }
+
+        loop {
+            tokio::select! {
+                _ = beacon_interval.tick() => {
+                    let current_name = display_name.lock().unwrap().clone();
+                    if let Ok(bytes) = serde_json::to_vec(&LanPacket::Beacon {
+                        peer_id: my_peer_id.clone(),
+                        name: current_name,
+                        ws_port,
+                    }) {
+                        for target in compute_broadcast_targets() {
+                            let _ = sock.send_to(&bytes, target).await;
+                        }
+                    }
+                }
+
+                Ok((len, src_addr)) = sock.recv_from(&mut buf) => {
+                    let Ok(pkt) = serde_json::from_slice::<LanPacket>(&buf[..len]) else {
+                        continue;
+                    };
+
+                    match pkt {
+                        LanPacket::Beacon { peer_id, name, ws_port: peer_ws_port } => {
+                            if peer_id == my_peer_id {
+                                continue;
+                            }
+                            let ip = src_addr.ip().to_string();
+                            let peer = LanPeer {
+                                id: peer_id.clone(),
+                                name,
+                                ws_url: format_ws_url(&ip, peer_ws_port),
+                                ip,
+                                ws_port: peer_ws_port,
+                            };
+                            upsert_peer(&app, &discovered_peers, peer);
+                        }
+
+                        LanPacket::Probe { peer_id } => {
+                            if peer_id == my_peer_id {
+                                continue;
+                            }
+                            let current_name = display_name.lock().unwrap().clone();
+                            if let Ok(bytes) = serde_json::to_vec(&LanPacket::Beacon {
+                                peer_id: my_peer_id.clone(),
+                                name: current_name,
+                                ws_port,
+                            }) {
+                                let _ = sock.send_to(&bytes, src_addr).await;
+                            }
+                        }
+
+                        LanPacket::CodeQuery { hash } => {
+                            let offer_opt = code_offers.lock().unwrap().get(&hash).cloned();
+                            if let Some(data) = offer_opt {
+                                if let Ok(bytes) = serde_json::to_vec(&LanPacket::CodeOffer {
+                                    hash,
+                                    data: B64.encode(&data),
+                                }) {
+                                    let _ = sock.send_to(&bytes, src_addr).await;
+                                }
+                            }
+                        }
+
+                        LanPacket::CodeOffer { hash, data } => {
+                            if let Ok(decoded) = B64.decode(data) {
+                                if let Some(tx) = code_offer_waiters.lock().unwrap().get(&hash).cloned() {
+                                    let _ = tx.send((src_addr, decoded));
+                                }
+                            }
+                        }
+
+                        LanPacket::CodeAnswer { hash, data } => {
+                            if let Ok(decoded) = B64.decode(data) {
+                                if let Some(tx) = code_answer_waiters.lock().unwrap().remove(&hash) {
+                                    let _ = tx.send(decoded);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_mdns_listener(
+    app: AppHandle,
+    my_peer_id: String,
+    my_name: String,
+    my_ip: String,
+    ws_port: u16,
+    discovered_peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+) {
+    std::thread::spawn(move || {
+        let mdns = match ServiceDaemon::new() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let service_type = "_ghostmeet._udp.local.";
+        let host_name = format!("{}.local.", my_peer_id);
+
+        let mut properties = HashMap::new();
+        properties.insert("ws_port".to_string(), ws_port.to_string());
+        properties.insert("name".to_string(), my_name);
+        properties.insert("peer_id".to_string(), my_peer_id.clone());
+
+        if let Ok(my_service) = ServiceInfo::new(
+            service_type,
+            &my_peer_id,
+            &host_name,
+            &my_ip,
+            ws_port,
+            Some(properties),
+        ) {
+            let _ = mdns.register(my_service);
+        }
+
+        if let Ok(receiver) = mdns.browse(service_type) {
+            while let Ok(event) = receiver.recv() {
+                if let ServiceEvent::ServiceResolved(info) = event {
+                    let fullname = info.get_fullname().to_string();
+                    let peer_id = info
+                        .get_property_val_str("peer_id")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| fullname.clone());
+
+                    if peer_id == my_peer_id {
+                        continue;
+                    }
+
+                    let peer_name = info
+                        .get_property_val_str("name")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| peer_id.clone());
+
+                    let peer_port = info
+                        .get_property_val_str("ws_port")
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .unwrap_or_else(|| info.get_port());
+
+                    let peer_ip = info
+                        .get_addresses_v4()
+                        .into_iter()
+                        .next()
+                        .map(|ip| ip.to_string())
+                        .or_else(|| {
+                            info.get_addresses()
+                                .iter()
+                                .next()
+                                .map(|ip| ip.to_string())
+                        });
+
+                    if let Some(ip) = peer_ip {
+                        let peer = LanPeer {
+                            id: peer_id,
+                            name: peer_name,
+                            ws_url: format_ws_url(&ip, peer_port),
+                            ip,
+                            ws_port: peer_port,
+                        };
+                        upsert_peer(&app, &discovered_peers, peer);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn upsert_peer(
+    app: &AppHandle,
+    discovered_peers: &Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
+    peer: LanPeer,
+) {
+    let should_emit = {
+        let mut map = discovered_peers.lock().unwrap();
+        let changed = match map.get(&peer.id) {
+            Some((existing, _)) => {
+                existing.name != peer.name
+                    || existing.ip != peer.ip
+                    || existing.ws_port != peer.ws_port
+            }
+            None => true,
+        };
+        map.insert(peer.id.clone(), (peer.clone(), Instant::now()));
+        changed
+    };
+
+    if should_emit {
+        let _ = app.emit("lan-peer-found", peer);
+    }
+}
+
+fn compute_broadcast_targets() -> Vec<SocketAddr> {
+    let mut targets = HashSet::new();
+    targets.insert(SocketAddr::from((Ipv4Addr::BROADCAST, LAN_UDP_PORT)));
+    targets.insert(SocketAddr::from((LAN_MULTICAST_V4, LAN_UDP_PORT)));
+    targets.insert(SocketAddr::from((Ipv4Addr::LOCALHOST, LAN_UDP_PORT)));
+
+    if let Ok(ifas) = local_ip_address::list_afinet_netifas() {
+        for (_, ip) in ifas {
+            if let IpAddr::V4(v4) = ip {
+                if !v4.is_loopback() && !v4.is_link_local() {
+                    let o = v4.octets();
+                    let subnet_bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
+                    targets.insert(SocketAddr::from((subnet_bcast, LAN_UDP_PORT)));
+                }
+            }
+        }
+    }
+
+    targets.into_iter().collect()
 }
 
 fn detect_local_ip() -> IpAddr {

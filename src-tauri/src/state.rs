@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub struct AppState {
     pub notes: Mutex<EphemeralNotes>,
     pub mcp_port: Mutex<Option<u16>>,
     pub p2p: crate::p2p::GhostMeetP2p,
-    pub lan: crate::lan::LanState,
+    pub lan: Arc<crate::lan::LanState>,
 }
 
 impl AppState {
@@ -80,7 +80,7 @@ impl AppState {
             notes: Mutex::new(EphemeralNotes::default()),
             mcp_port: Mutex::new(None),
             p2p: crate::p2p::GhostMeetP2p::new(),
-            lan: crate::lan::LanState::new(),
+            lan: Arc::new(crate::lan::LanState::new()),
         }
     }
 

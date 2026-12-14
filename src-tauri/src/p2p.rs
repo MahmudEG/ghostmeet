@@ -3,50 +3,42 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
-use futures_util::StreamExt;
-use libp2p::{
-    dcutr, identify, kad, mdns, noise, relay,
-    swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use flate2::{
+    read::DeflateDecoder,
+    write::DeflateEncoder,
+    Compression,
 };
+use futures_util::{SinkExt, StreamExt};
+use k256::schnorr::SigningKey as NostrSigningKey;
+use mainline::{async_dht::AsyncDht, Dht, MutableItem, SigningKey as DhtSigningKey};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
-    str::FromStr,
+    io::{Read, Write},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use zeroize::Zeroizing;
 
 pub const INVITE_TTL_SECS: u64 = 60;
+const BEP44_MAX_BYTES: usize = 990;
 
 // 32 unambiguous uppercase alphanumeric characters (no I, O, 0, 1) -> zero modulo bias over u8.
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-const BOOTSTRAP_PEERS: &[(&str, &str)] = &[
-    (
-        "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
-        "/dnsaddr/bootstrap.libp2p.io",
-    ),
-    (
-        "QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
-        "/dnsaddr/bootstrap.libp2p.io",
-    ),
-    (
-        "QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
-        "/dnsaddr/bootstrap.libp2p.io",
-    ),
-    (
-        "QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
-        "/dnsaddr/bootstrap.libp2p.io",
-    ),
+const NOSTR_RELAYS: &[&str] = &[
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,12 +51,14 @@ struct ActiveDiscovery {
     session_id: u64,
     #[allow(dead_code)]
     code: Zeroizing<String>,
+    code_hash: String,
     cancel_tx: Option<oneshot::Sender<()>>,
     answer_tx: Option<mpsc::UnboundedSender<Zeroizing<String>>>,
     locked: bool,
 }
 
 pub struct GhostMeetP2p {
+    dht: Arc<OnceLock<AsyncDht>>,
     active: Arc<Mutex<Option<ActiveDiscovery>>>,
     next_id: AtomicU64,
 }
@@ -72,12 +66,27 @@ pub struct GhostMeetP2p {
 impl GhostMeetP2p {
     pub fn new() -> Self {
         Self {
+            dht: Arc::new(OnceLock::new()),
             active: Arc::new(Mutex::new(None)),
             next_id: AtomicU64::new(1),
         }
     }
 
-    /// Immediately shuts down any active discovery Swarm and zeroizes sensitive tokens in RAM.
+    /// Pre-warms the BitTorrent Mainline DHT client in the background at app startup
+    /// so online invites and joins avoid cold-start bootstrap delays.
+    pub fn warm_up(&self) {
+        let cell = self.dht.clone();
+        std::thread::spawn(move || {
+            if cell.get().is_some() {
+                return;
+            }
+            if let Ok(client) = Dht::client() {
+                let _ = cell.set(client.as_async());
+            }
+        });
+    }
+
+    /// Immediately shuts down active discovery tasks and zeroizes sensitive tokens in RAM.
     pub fn wipe_all(&self) {
         let mut guard = self.active.lock().unwrap();
         if let Some(mut session) = guard.take() {
@@ -91,14 +100,7 @@ impl GhostMeetP2p {
 
     /// Single-use lock: immediately closes the temporary discovery listener after peer handshake.
     pub fn lock_and_close(&self) {
-        let mut guard = self.active.lock().unwrap();
-        if let Some(mut session) = guard.take() {
-            session.locked = true;
-            if let Some(tx) = session.cancel_tx.take() {
-                let _ = tx.send(());
-            }
-            drop(session);
-        }
+        self.wipe_all();
     }
 
     pub fn send_guest_answer(&self, answer_sdp: String) -> Result<(), String> {
@@ -114,17 +116,8 @@ impl GhostMeetP2p {
             .as_ref()
             .ok_or_else(|| "Current session is not expecting a guest answer".to_string())?;
         tx.send(Zeroizing::new(answer_sdp))
-            .map_err(|e| format!("Failed to forward guest answer to P2P swarm: {}", e))
+            .map_err(|e| format!("Failed to forward guest answer to P2P task: {}", e))
     }
-}
-
-#[derive(NetworkBehaviour)]
-struct GhostMeetBehaviour {
-    kademlia: kad::Behaviour<kad::store::MemoryStore>,
-    identify: identify::Behaviour,
-    mdns: mdns::tokio::Behaviour,
-    relay_client: relay::client::Behaviour,
-    dcutr: dcutr::Behaviour,
 }
 
 /// Generates a cryptographically random, single-use invite token formatted as `ghostmeet://GM-XXXX-XXXX`.
@@ -156,27 +149,67 @@ pub fn normalize_code(code: &str) -> String {
     without_scheme.trim().to_uppercase()
 }
 
-fn derive_record_key(kind: &str, code: &str) -> kad::RecordKey {
+fn sha256_bytes(input: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(format!("ghostmeet:v1:{}:{}", kind, normalize_code(code)).as_bytes());
-    let digest = hasher.finalize();
-    kad::RecordKey::new(&digest)
+    hasher.update(input.as_bytes());
+    hasher.finalize().into()
+}
+
+fn derive_code_hash(code: &str) -> String {
+    hex::encode(sha256_bytes(&format!("ghostmeet:v2:lan:{}", normalize_code(code))))
+}
+
+fn derive_dht_signer(kind: &str, code: &str) -> DhtSigningKey {
+    let seed = sha256_bytes(&format!("ghostmeet:v2:dht:{}:{}", kind, normalize_code(code)));
+    DhtSigningKey::from_bytes(&seed)
+}
+
+fn derive_nostr_tag(kind: &str, code: &str) -> String {
+    hex::encode(sha256_bytes(&format!(
+        "ghostmeet:v2:nostr-tag:{}:{}",
+        kind,
+        normalize_code(code)
+    )))
+}
+
+fn derive_nostr_signer(kind: &str, code: &str) -> NostrSigningKey {
+    let mut seed = sha256_bytes(&format!(
+        "ghostmeet:v2:nostr-key:{}:{}",
+        kind,
+        normalize_code(code)
+    ));
+    loop {
+        if let Ok(sk) = NostrSigningKey::from_bytes(&seed) {
+            return sk;
+        }
+        seed = Sha256::digest(seed).into();
+    }
 }
 
 fn derive_aes_key(code: &str) -> Zeroizing<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("ghostmeet:v1:aes256:{}", normalize_code(code)).as_bytes());
-    Zeroizing::new(hasher.finalize().into())
+    Zeroizing::new(sha256_bytes(&format!(
+        "ghostmeet:v2:aes256:{}",
+        normalize_code(code)
+    )))
 }
 
-fn encrypt_sdp(code: &str, sdp: &str) -> Result<Vec<u8>, String> {
+/// Compresses SDP with Deflate and encrypts with AES-256-GCM so payloads fit BEP 44 (<= 1000B).
+fn pack_sdp(code: &str, sdp: &str) -> Result<Vec<u8>, String> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(sdp.as_bytes())
+        .map_err(|e| format!("Failed to compress SDP: {}", e))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("Failed to finish SDP compression: {}", e))?;
+
     let key = derive_aes_key(code);
     let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|e| e.to_string())?;
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, sdp.as_bytes())
+        .encrypt(nonce, compressed.as_ref())
         .map_err(|e| format!("Failed to encrypt SDP payload: {}", e))?;
 
     let mut payload = Vec::with_capacity(12 + ciphertext.len());
@@ -185,117 +218,207 @@ fn encrypt_sdp(code: &str, sdp: &str) -> Result<Vec<u8>, String> {
     Ok(payload)
 }
 
-fn decrypt_sdp(code: &str, payload: &[u8]) -> Result<Zeroizing<String>, String> {
+fn unpack_sdp(code: &str, payload: &[u8]) -> Result<Zeroizing<String>, String> {
     if payload.len() < 13 {
         return Err("Encrypted P2P payload is too short".into());
     }
     let key = derive_aes_key(code);
     let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|e| e.to_string())?;
     let nonce = Nonce::from_slice(&payload[..12]);
-    let plaintext = Zeroizing::new(
+    let compressed = Zeroizing::new(
         cipher
             .decrypt(nonce, &payload[12..])
             .map_err(|e| format!("Decryption failed: {}", e))?,
     );
-    let sdp = std::str::from_utf8(&plaintext)
-        .map_err(|e| format!("Invalid UTF-8 in SDP payload: {}", e))?
-        .to_owned();
+
+    let mut decoder = DeflateDecoder::new(compressed.as_slice());
+    let mut sdp = String::new();
+    decoder
+        .read_to_string(&mut sdp)
+        .map_err(|e| format!("Failed to decompress SDP payload: {}", e))?;
     Ok(Zeroizing::new(sdp))
 }
 
-fn clear_if_matching(active: &Arc<Mutex<Option<ActiveDiscovery>>>, session_id: u64) {
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn build_nostr_event_json(kind: &str, code: &str, packed: &[u8], ttl_secs: u64) -> Option<String> {
+    let signer = derive_nostr_signer(kind, code);
+    let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+    let created_at = unix_now_secs();
+    let expiration = (created_at + ttl_secs + 60).to_string();
+    let tag_hash = derive_nostr_tag(kind, code);
+    let content = B64.encode(packed);
+    let tags = json!([
+        ["d", tag_hash],
+        ["t", tag_hash],
+        ["expiration", expiration]
+    ]);
+
+    let preimage = serde_json::to_string(&json!([
+        0,
+        &pubkey_hex,
+        created_at,
+        30078,
+        &tags,
+        &content
+    ]))
+    .ok()?;
+
+    let id_bytes: [u8; 32] = Sha256::digest(preimage.as_bytes()).into();
+    let id_hex = hex::encode(id_bytes);
+
+    let mut aux_rand = [0u8; 32];
+    OsRng.fill_bytes(&mut aux_rand);
+    let sig = signer.sign_raw(&id_bytes, &aux_rand).ok()?;
+    let sig_hex = hex::encode(sig.to_bytes());
+
+    let event = json!({
+        "id": id_hex,
+        "pubkey": pubkey_hex,
+        "created_at": created_at,
+        "kind": 30078,
+        "tags": tags,
+        "content": content,
+        "sig": sig_hex
+    });
+
+    serde_json::to_string(&json!(["EVENT", event])).ok()
+}
+
+async fn publish_to_nostr_relay(relay_url: &'static str, event_msg: String) {
+    let Ok(Ok((mut ws, _))) =
+        tokio::time::timeout(Duration::from_secs(4), connect_async(relay_url)).await
+    else {
+        return;
+    };
+    let _ = ws.send(Message::Text(event_msg)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = ws.close(None).await;
+}
+
+async fn publish_to_all_relays(event_msg: String) {
+    let mut handles = Vec::with_capacity(NOSTR_RELAYS.len());
+    for &url in NOSTR_RELAYS {
+        let msg = event_msg.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            publish_to_nostr_relay(url, msg).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
+async fn watch_nostr_relay(
+    relay_url: &'static str,
+    watch_tag: String,
+    publish_event_opt: Option<String>,
+    code: String,
+    win_tx: mpsc::UnboundedSender<Zeroizing<String>>,
+) {
+    let Ok(Ok((mut ws, _))) =
+        tokio::time::timeout(Duration::from_secs(5), connect_async(relay_url)).await
+    else {
+        return;
+    };
+
+    if let Some(event_msg) = publish_event_opt {
+        let _ = ws.send(Message::Text(event_msg)).await;
+    }
+
+    let since = unix_now_secs().saturating_sub(180);
+    let sub_id = format!("gm-{}", &watch_tag[..10]);
+    let req = json!([
+        "REQ",
+        sub_id,
+        {
+            "kinds": [30078],
+            "#t": [watch_tag],
+            "since": since
+        }
+    ]);
+    if ws.send(Message::Text(req.to_string())).await.is_err() {
+        return;
+    }
+
+    while let Some(Ok(msg)) = ws.next().await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else {
+            continue;
+        };
+        if arr.first().and_then(|v| v.as_str()) != Some("EVENT") || arr.len() < 3 {
+            continue;
+        }
+        let Some(content_b64) = arr[2].get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(encrypted) = B64.decode(content_b64) else {
+            continue;
+        };
+        if let Ok(sdp) = unpack_sdp(&code, &encrypted) {
+            let _ = win_tx.send(sdp);
+            break;
+        }
+    }
+}
+
+async fn ensure_async_dht(dht_cell: &Arc<OnceLock<AsyncDht>>) -> Option<AsyncDht> {
+    if let Some(existing) = dht_cell.get() {
+        return Some(existing.clone());
+    }
+    let cell = dht_cell.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(existing) = cell.get() {
+            return Some(existing.clone());
+        }
+        if let Ok(client) = Dht::client() {
+            let async_dht = client.as_async();
+            let _ = cell.set(async_dht.clone());
+            return Some(async_dht);
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn query_dht_first_valid(
+    dht: &AsyncDht,
+    pubkey_bytes: &[u8; 32],
+    code: &str,
+) -> Option<Zeroizing<String>> {
+    let mut stream = dht.get_mutable(pubkey_bytes, None, None);
+    let lookup = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = stream.next().await {
+            if let Ok(sdp) = unpack_sdp(code, item.value()) {
+                return Some(sdp);
+            }
+        }
+        None
+    })
+    .await;
+
+    lookup.ok().flatten()
+}
+
+fn clear_if_matching(active: &Arc<Mutex<Option<ActiveDiscovery>>>, session_id: u64) -> Option<String> {
     let mut guard = active.lock().unwrap();
     if let Some(ref current) = *guard {
         if current.session_id == session_id {
+            let hash = current.code_hash.clone();
             guard.take();
+            return Some(hash);
         }
     }
-}
-
-fn build_ephemeral_swarm(
-) -> Result<Swarm<GhostMeetBehaviour>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut swarm = SwarmBuilder::with_new_identity()
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_dns()?
-        .with_relay_client(noise::Config::new, yamux::Config::default)?
-        .with_behaviour(|key, relay_client| {
-            let local_peer_id = key.public().to_peer_id();
-            let mut kad_config = kad::Config::new(StreamProtocol::new("/ipfs/kad/1.0.0"));
-            kad_config.set_query_timeout(Duration::from_secs(60));
-            let store = kad::store::MemoryStore::new(local_peer_id);
-            let mut kademlia = kad::Behaviour::with_config(local_peer_id, store, kad_config);
-            kademlia.set_mode(Some(kad::Mode::Server));
-
-            let identify = identify::Behaviour::new(identify::Config::new(
-                "/ghostmeet/1.0.0".to_string(),
-                key.public(),
-            ));
-
-            let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)?;
-            let dcutr = dcutr::Behaviour::new(local_peer_id);
-
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(GhostMeetBehaviour {
-                kademlia,
-                identify,
-                mdns,
-                relay_client,
-                dcutr,
-            })
-        })?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
-        .build();
-
-    // Prioritize IPv6 listener first (best-effort on IPv4-only networks), then bind IPv4 fallback.
-    let _ = swarm.listen_on("/ip6/::/tcp/0".parse()?);
-    swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
-
-    for (peer_id_str, addr_str) in BOOTSTRAP_PEERS {
-        if let (Ok(peer_id), Ok(addr)) =
-            (PeerId::from_str(peer_id_str), Multiaddr::from_str(addr_str))
-        {
-            swarm
-                .behaviour_mut()
-                .kademlia
-                .add_address(&peer_id, addr);
-        }
-    }
-
-    let _ = swarm.behaviour_mut().kademlia.bootstrap();
-    Ok(swarm)
-}
-
-fn handle_common_swarm_event(
-    swarm: &mut Swarm<GhostMeetBehaviour>,
-    event: &SwarmEvent<GhostMeetBehaviourEvent>,
-) -> bool {
-    match event {
-        SwarmEvent::Behaviour(GhostMeetBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
-            for (peer_id, addr) in list {
-                swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(peer_id, addr.clone());
-            }
-            true
-        }
-        SwarmEvent::Behaviour(GhostMeetBehaviourEvent::Identify(
-            identify::Event::Received { peer_id, info, .. },
-        )) => {
-            for addr in &info.listen_addrs {
-                swarm
-                    .behaviour_mut()
-                    .kademlia
-                    .add_address(peer_id, addr.clone());
-            }
-            true
-        }
-        _ => false,
-    }
+    None
 }
 
 pub fn start_host_session(
@@ -311,61 +434,92 @@ pub fn start_host_session(
     }
 
     let ttl = ttl_secs.unwrap_or(INVITE_TTL_SECS).clamp(30, 300);
-    let encrypted_offer = encrypt_sdp(&normalized, &offer_sdp)?;
+    let packed_offer = pack_sdp(&normalized, &offer_sdp)?;
     let _offer_zeroize = Zeroizing::new(offer_sdp);
 
     app_state.p2p.wipe_all();
 
     let session_id = app_state.p2p.next_id.fetch_add(1, Ordering::Relaxed);
+    let code_hash = derive_code_hash(&normalized);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let (lan_answer_tx, mut lan_answer_rx) = oneshot::channel::<Vec<u8>>();
 
     {
         let mut guard = app_state.p2p.active.lock().unwrap();
         *guard = Some(ActiveDiscovery {
             session_id,
             code: Zeroizing::new(normalized.clone()),
+            code_hash: code_hash.clone(),
             cancel_tx: Some(cancel_tx),
             answer_tx: None,
             locked: false,
         });
     }
 
+    app_state
+        .lan
+        .register_code_offer(&code_hash, packed_offer.clone(), lan_answer_tx);
+
     let full_token = format!("ghostmeet://{}", normalized);
     app_state.set_invite_countdown(true, ttl, Some(&full_token));
 
     let active_ref = app_state.p2p.active.clone();
+    let dht_cell = app_state.p2p.dht.clone();
     let code_secret = Zeroizing::new(normalized);
 
     tauri::async_runtime::spawn(async move {
-        let mut swarm = match build_ephemeral_swarm() {
-            Ok(s) => s,
-            Err(err) => {
-                clear_if_matching(&active_ref, session_id);
-                app_state.set_invite_countdown(false, 0, None);
-                let _ = app.emit("p2p-status", format!("Failed to start P2P listener: {}", err));
-                return;
-            }
-        };
-
         let _ = app.emit("invite-tick", ttl);
         let _ = app.emit(
             "p2p-status",
-            "Ephemeral P2P listener active (IPv6 prioritized). Waiting for peer...",
+            "Invite active across LAN + DHT + Decentralized Relays. Waiting for peer...",
         );
 
-        let offer_record = kad::Record {
-            key: derive_record_key("offer", &code_secret),
-            value: encrypted_offer,
-            publisher: Some(*swarm.local_peer_id()),
-            expires: None,
-        };
-        let _ = swarm
-            .behaviour_mut()
-            .kademlia
-            .put_record(offer_record.clone(), kad::Quorum::One);
+        let (win_tx, mut win_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
 
-        let answer_key = derive_record_key("answer", &code_secret);
-        let mut pending_answer_queries: HashSet<kad::QueryId> = HashSet::new();
+        // Path C: Publish encrypted offer & subscribe for instant answer across decentralized Nostr relays
+        let offer_event = build_nostr_event_json("offer", &code_secret, &packed_offer, ttl);
+        let answer_tag = derive_nostr_tag("answer", &code_secret);
+        let mut relay_tasks = Vec::new();
+        for &relay_url in NOSTR_RELAYS {
+            let tx = win_tx.clone();
+            let tag = answer_tag.clone();
+            let code_clone = code_secret.to_string();
+            let pub_ev = offer_event.clone();
+            relay_tasks.push(tauri::async_runtime::spawn(async move {
+                watch_nostr_relay(relay_url, tag, pub_ev, code_clone, tx).await;
+            }));
+        }
+
+        // Path B: Publish compressed+encrypted offer to pre-warmed BitTorrent Mainline DHT (BEP 44)
+        let dht_task = if packed_offer.len() <= BEP44_MAX_BYTES {
+            let dht_cell_clone = dht_cell.clone();
+            let offer_bytes = packed_offer.clone();
+            let code_clone = code_secret.to_string();
+            let tx = win_tx.clone();
+            Some(tauri::async_runtime::spawn(async move {
+                let Some(dht) = ensure_async_dht(&dht_cell_clone).await else {
+                    return;
+                };
+                let offer_signer = derive_dht_signer("offer", &code_clone);
+                let answer_pubkey = derive_dht_signer("answer", &code_clone)
+                    .verifying_key()
+                    .to_bytes();
+                let seq = unix_now_secs() as i64;
+                let item = MutableItem::new(offer_signer, &offer_bytes, seq, None);
+                let _ = dht.put_mutable(item, None).await;
+
+                let mut poll = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    poll.tick().await;
+                    if let Some(sdp) = query_dht_first_valid(&dht, &answer_pubkey, &code_clone).await {
+                        let _ = tx.send(sdp);
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let start_time = tokio::time::Instant::now();
         let mut tick_interval = tokio::time::interval_at(
@@ -373,11 +527,54 @@ pub fn start_host_session(
             Duration::from_secs(1),
         );
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut lan_rx_active = true;
 
         loop {
             tokio::select! {
                 _ = &mut cancel_rx => {
+                    app_state.lan.clear_code_offer(&code_hash);
                     app_state.set_invite_countdown(false, 0, None);
+                    break;
+                }
+
+                res = &mut lan_answer_rx, if lan_rx_active => {
+                    lan_rx_active = false;
+                    if let Ok(lan_enc) = res {
+                        if let Ok(answer_sdp) = unpack_sdp(&code_secret, &lan_enc) {
+                            clear_if_matching(&active_ref, session_id);
+                            app_state.lan.clear_code_offer(&code_hash);
+                            app_state.set_invite_countdown(false, 0, None);
+                            let _ = app.emit(
+                                "p2p-status",
+                                "LAN peer answered (<50ms)! Completing direct WebRTC...",
+                            );
+                            let _ = app.emit(
+                                "ghost-answer-received",
+                                SignalPayload {
+                                    code: format!("ghostmeet://{}", code_secret.as_str()),
+                                    sdp: answer_sdp.to_string(),
+                                },
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                Some(answer_sdp) = win_rx.recv() => {
+                    clear_if_matching(&active_ref, session_id);
+                    app_state.lan.clear_code_offer(&code_hash);
+                    app_state.set_invite_countdown(false, 0, None);
+                    let _ = app.emit(
+                        "p2p-status",
+                        "Peer answered! Locking invite code & establishing direct WebRTC...",
+                    );
+                    let _ = app.emit(
+                        "ghost-answer-received",
+                        SignalPayload {
+                            code: format!("ghostmeet://{}", code_secret.as_str()),
+                            sdp: answer_sdp.to_string(),
+                        },
+                    );
                     break;
                 }
 
@@ -385,9 +582,10 @@ pub fn start_host_session(
                     let elapsed = start_time.elapsed().as_secs();
                     if elapsed >= ttl {
                         clear_if_matching(&active_ref, session_id);
+                        app_state.lan.clear_code_offer(&code_hash);
                         app_state.set_invite_countdown(false, 0, None);
                         let _ = app.emit("invite-tick", 0u64);
-                        let _ = app.emit("p2p-status", "Code expired. Ephemeral P2P listener destroyed.");
+                        let _ = app.emit("p2p-status", "Code expired. Ephemeral listener destroyed.");
                         let _ = app.emit("invite-expired", format!("ghostmeet://{}", code_secret.as_str()));
                         break;
                     }
@@ -395,73 +593,15 @@ pub fn start_host_session(
                     let remaining = ttl - elapsed;
                     app_state.set_invite_countdown(true, remaining, None);
                     let _ = app.emit("invite-tick", remaining);
-
-                    if elapsed % 2 == 0 {
-                        let qid = swarm.behaviour_mut().kademlia.get_record(answer_key.clone());
-                        pending_answer_queries.insert(qid);
-                    }
-                    if elapsed % 6 == 0 {
-                        let _ = swarm
-                            .behaviour_mut()
-                            .kademlia
-                            .put_record(offer_record.clone(), kad::Quorum::One);
-                    }
-                }
-
-                event = swarm.select_next_some() => {
-                    if handle_common_swarm_event(&mut swarm, &event) {
-                        let _ = swarm
-                            .behaviour_mut()
-                            .kademlia
-                            .put_record(offer_record.clone(), kad::Quorum::One);
-                    }
-
-                    if let SwarmEvent::Behaviour(GhostMeetBehaviourEvent::Kademlia(
-                        kad::Event::OutboundQueryProgressed { id, result, .. },
-                    )) = event
-                    {
-                        match result {
-                            kad::QueryResult::Bootstrap(Ok(ok)) if ok.num_remaining == 0 => {
-                                let _ = swarm
-                                    .behaviour_mut()
-                                    .kademlia
-                                    .put_record(offer_record.clone(), kad::Quorum::One);
-                                let _ = app.emit(
-                                    "p2p-status",
-                                    "Connected to decentralized DHT. Ephemeral code live.",
-                                );
-                            }
-                            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(
-                                kad::PeerRecord { record, .. },
-                            ))) => {
-                                if pending_answer_queries.remove(&id) {
-                                    if let Ok(answer_sdp) = decrypt_sdp(&code_secret, &record.value) {
-                                        // Single-use lock: tear down listener immediately after first valid answer.
-                                        clear_if_matching(&active_ref, session_id);
-                                        app_state.set_invite_countdown(false, 0, None);
-                                        let _ = app.emit(
-                                            "p2p-status",
-                                            "Peer answered! Locking invite code & establishing direct WebRTC...",
-                                        );
-                                        let _ = app.emit(
-                                            "ghost-answer-received",
-                                            SignalPayload {
-                                                code: format!("ghostmeet://{}", code_secret.as_str()),
-                                                sdp: answer_sdp.to_string(),
-                                            },
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            kad::QueryResult::GetRecord(Err(_)) => {
-                                pending_answer_queries.remove(&id);
-                            }
-                            _ => {}
-                        }
-                    }
                 }
             }
+        }
+
+        for h in relay_tasks {
+            h.abort();
+        }
+        if let Some(h) = dht_task {
+            h.abort();
         }
     });
 
@@ -470,7 +610,7 @@ pub fn start_host_session(
 
 pub fn start_guest_session(
     app: AppHandle,
-    p2p: &GhostMeetP2p,
+    app_state: Arc<AppState>,
     code: String,
 ) -> Result<(), String> {
     let normalized = normalize_code(&code);
@@ -478,121 +618,148 @@ pub fn start_guest_session(
         return Err("Invite code cannot be empty".into());
     }
 
-    p2p.wipe_all();
+    app_state.p2p.wipe_all();
 
-    let session_id = p2p.next_id.fetch_add(1, Ordering::Relaxed);
+    let session_id = app_state.p2p.next_id.fetch_add(1, Ordering::Relaxed);
+    let code_hash = derive_code_hash(&normalized);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
 
     {
-        let mut guard = p2p.active.lock().unwrap();
+        let mut guard = app_state.p2p.active.lock().unwrap();
         *guard = Some(ActiveDiscovery {
             session_id,
             code: Zeroizing::new(normalized.clone()),
+            code_hash: code_hash.clone(),
             cancel_tx: Some(cancel_tx),
             answer_tx: Some(answer_tx),
             locked: false,
         });
     }
 
-    let active_ref = p2p.active.clone();
+    let active_ref = app_state.p2p.active.clone();
+    let dht_cell = app_state.p2p.dht.clone();
     let code_secret = Zeroizing::new(normalized);
 
     tauri::async_runtime::spawn(async move {
-        let mut swarm = match build_ephemeral_swarm() {
-            Ok(s) => s,
-            Err(err) => {
-                clear_if_matching(&active_ref, session_id);
-                let _ = app.emit("p2p-status", format!("Failed to start P2P node: {}", err));
-                return;
-            }
-        };
-
         let _ = app.emit(
             "p2p-status",
-            "Searching decentralized P2P network for host (IPv6 prioritized)...",
+            "Locating host via LAN + Mainline DHT + Decentralized Relays...",
         );
 
-        let offer_key = derive_record_key("offer", &code_secret);
-        let answer_key = derive_record_key("answer", &code_secret);
-        let mut pending_offer_queries: HashSet<kad::QueryId> = HashSet::new();
+        let (win_tx, mut win_rx) = mpsc::unbounded_channel::<(Option<std::net::SocketAddr>, Zeroizing<String>)>();
 
-        let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
-        pending_offer_queries.insert(qid);
-
-        let start_time = tokio::time::Instant::now();
-        let mut poll_interval = tokio::time::interval_at(
-            start_time + Duration::from_secs(2),
-            Duration::from_secs(2),
-        );
-        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                _ = &mut cancel_rx => {
-                    clear_if_matching(&active_ref, session_id);
-                    return;
-                }
-
-                _ = poll_interval.tick() => {
-                    if start_time.elapsed().as_secs() >= 120 {
-                        clear_if_matching(&active_ref, session_id);
-                        let _ = app.emit(
-                            "p2p-status",
-                            "Invite code timed out or not found. Try manual SDP fallback.",
-                        );
-                        let _ = app.emit("invite-expired", format!("ghostmeet://{}", code_secret.as_str()));
+        // Path A: Instant LAN UDP query (< 50ms on same Wi-Fi)
+        let lan_state = app_state.lan.clone();
+        let lan_hash = code_hash.clone();
+        let lan_code = code_secret.to_string();
+        let lan_tx = win_tx.clone();
+        let lan_task = tauri::async_runtime::spawn(async move {
+            for _ in 0..3 {
+                if let Some((host_addr, enc)) =
+                    lan_state.query_lan_code(&lan_hash, Duration::from_millis(600)).await
+                {
+                    if let Ok(sdp) = unpack_sdp(&lan_code, &enc) {
+                        let _ = lan_tx.send((Some(host_addr), sdp));
                         return;
                     }
-                    let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
-                    pending_offer_queries.insert(qid);
                 }
+            }
+        });
 
-                event = swarm.select_next_some() => {
-                    if handle_common_swarm_event(&mut swarm, &event) {
-                        let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
-                        pending_offer_queries.insert(qid);
-                    }
+        // Path C: Public decentralized Nostr relays (< 500ms worldwide)
+        let offer_tag = derive_nostr_tag("offer", &code_secret);
+        let (nostr_tx, mut nostr_rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
+        let mut relay_tasks = Vec::new();
+        for &relay_url in NOSTR_RELAYS {
+            let tx = nostr_tx.clone();
+            let tag = offer_tag.clone();
+            let code_clone = code_secret.to_string();
+            relay_tasks.push(tauri::async_runtime::spawn(async move {
+                watch_nostr_relay(relay_url, tag, None, code_clone, tx).await;
+            }));
+        }
+        let bridge_tx = win_tx.clone();
+        let nostr_bridge = tauri::async_runtime::spawn(async move {
+            if let Some(sdp) = nostr_rx.recv().await {
+                let _ = bridge_tx.send((None, sdp));
+            }
+        });
 
-                    if let SwarmEvent::Behaviour(GhostMeetBehaviourEvent::Kademlia(
-                        kad::Event::OutboundQueryProgressed { id, result, .. },
-                    )) = event
-                    {
-                        match result {
-                            kad::QueryResult::Bootstrap(Ok(ok)) if ok.num_remaining == 0 => {
-                                let qid = swarm.behaviour_mut().kademlia.get_record(offer_key.clone());
-                                pending_offer_queries.insert(qid);
-                            }
-                            kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(
-                                kad::PeerRecord { record, .. },
-                            ))) => {
-                                if pending_offer_queries.remove(&id) {
-                                    if let Ok(offer_sdp) = decrypt_sdp(&code_secret, &record.value) {
-                                        let _ = app.emit(
-                                            "p2p-status",
-                                            "Host located! Generating DTLS-SRTP WebRTC answer...",
-                                        );
-                                        let _ = app.emit(
-                                            "ghost-offer-received",
-                                            SignalPayload {
-                                                code: format!("ghostmeet://{}", code_secret.as_str()),
-                                                sdp: offer_sdp.to_string(),
-                                            },
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                            kad::QueryResult::GetRecord(Err(_)) => {
-                                pending_offer_queries.remove(&id);
-                            }
-                            _ => {}
-                        }
-                    }
+        // Path B: Pre-warmed BitTorrent Mainline DHT BEP 44
+        let dht_cell_clone = dht_cell.clone();
+        let dht_code = code_secret.to_string();
+        let dht_tx = win_tx.clone();
+        let dht_task = tauri::async_runtime::spawn(async move {
+            let Some(dht) = ensure_async_dht(&dht_cell_clone).await else {
+                return;
+            };
+            let offer_pubkey = derive_dht_signer("offer", &dht_code)
+                .verifying_key()
+                .to_bytes();
+
+            let mut poll = tokio::time::interval(Duration::from_millis(1500));
+            loop {
+                poll.tick().await;
+                if let Some(sdp) = query_dht_first_valid(&dht, &offer_pubkey, &dht_code).await {
+                    let _ = dht_tx.send((None, sdp));
+                    break;
                 }
+            }
+        });
+
+        let found_host_addr: Option<std::net::SocketAddr>;
+
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                clear_if_matching(&active_ref, session_id);
+                lan_task.abort();
+                nostr_bridge.abort();
+                dht_task.abort();
+                for h in relay_tasks { h.abort(); }
+                return;
+            }
+            Some((lan_addr, offer_sdp)) = win_rx.recv() => {
+                found_host_addr = lan_addr;
+                let _ = app.emit(
+                    "p2p-status",
+                    if lan_addr.is_some() {
+                        "Host located on local Wi-Fi! Completing DTLS-SRTP handshake..."
+                    } else {
+                        "Host located! Generating DTLS-SRTP WebRTC answer..."
+                    },
+                );
+                let _ = app.emit(
+                    "ghost-offer-received",
+                    SignalPayload {
+                        code: format!("ghostmeet://{}", code_secret.as_str()),
+                        sdp: offer_sdp.to_string(),
+                    },
+                );
+            }
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                clear_if_matching(&active_ref, session_id);
+                lan_task.abort();
+                nostr_bridge.abort();
+                dht_task.abort();
+                for h in relay_tasks { h.abort(); }
+                let _ = app.emit(
+                    "p2p-status",
+                    "Invite code timed out or not found. Try Manual SDP Fallback.",
+                );
+                let _ = app.emit("invite-expired", format!("ghostmeet://{}", code_secret.as_str()));
+                return;
             }
         }
 
+        lan_task.abort();
+        nostr_bridge.abort();
+        dht_task.abort();
+        for h in relay_tasks {
+            h.abort();
+        }
+
+        // Wait for frontend's generated WebRTC answer SDP
         let answer_sdp = tokio::select! {
             _ = &mut cancel_rx => {
                 clear_if_matching(&active_ref, session_id);
@@ -607,14 +774,14 @@ pub fn start_guest_session(
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {
+            _ = tokio::time::sleep(Duration::from_secs(12)) => {
                 clear_if_matching(&active_ref, session_id);
                 let _ = app.emit("p2p-status", "Timed out generating WebRTC answer.");
                 return;
             }
         };
 
-        let encrypted_answer = match encrypt_sdp(&code_secret, &answer_sdp) {
+        let packed_answer = match pack_sdp(&code_secret, &answer_sdp) {
             Ok(enc) => enc,
             Err(err) => {
                 clear_if_matching(&active_ref, session_id);
@@ -623,47 +790,45 @@ pub fn start_guest_session(
             }
         };
 
-        let answer_record = kad::Record {
-            key: answer_key,
-            value: encrypted_answer,
-            publisher: Some(*swarm.local_peer_id()),
-            expires: None,
-        };
-        let _ = swarm
-            .behaviour_mut()
-            .kademlia
-            .put_record(answer_record.clone(), kad::Quorum::One);
         let _ = app.emit(
             "p2p-status",
-            "Encrypted answer sent via P2P. Completing direct WebRTC handshake...",
+            "Encrypted answer sent. Completing direct WebRTC handshake...",
         );
 
-        let publish_end = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut republish = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(2),
-            Duration::from_secs(2),
-        );
-        republish.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Publish answer concurrently over LAN (if discovered on LAN), Nostr relays, and Mainline DHT
+        let mut pub_tasks = Vec::new();
 
-        loop {
-            tokio::select! {
-                _ = &mut cancel_rx => break,
-                _ = tokio::time::sleep_until(publish_end) => break,
-                _ = republish.tick() => {
-                    let _ = swarm
-                        .behaviour_mut()
-                        .kademlia
-                        .put_record(answer_record.clone(), kad::Quorum::One);
+        if let Some(host_addr) = found_host_addr {
+            let lan = app_state.lan.clone();
+            let hash = code_hash.clone();
+            let bytes = packed_answer.clone();
+            pub_tasks.push(tauri::async_runtime::spawn(async move {
+                lan.send_lan_code_answer(host_addr, &hash, &bytes).await;
+            }));
+        }
+
+        if let Some(answer_event) = build_nostr_event_json("answer", &code_secret, &packed_answer, 120) {
+            pub_tasks.push(tauri::async_runtime::spawn(async move {
+                publish_to_all_relays(answer_event).await;
+            }));
+        }
+
+        if packed_answer.len() <= BEP44_MAX_BYTES {
+            let dht_cell_clone = dht_cell.clone();
+            let dht_code = code_secret.to_string();
+            let bytes = packed_answer;
+            pub_tasks.push(tauri::async_runtime::spawn(async move {
+                if let Some(dht) = ensure_async_dht(&dht_cell_clone).await {
+                    let signer = derive_dht_signer("answer", &dht_code);
+                    let seq = unix_now_secs() as i64;
+                    let item = MutableItem::new(signer, &bytes, seq, None);
+                    let _ = dht.put_mutable(item, None).await;
                 }
-                event = swarm.select_next_some() => {
-                    if handle_common_swarm_event(&mut swarm, &event) {
-                        let _ = swarm
-                            .behaviour_mut()
-                            .kademlia
-                            .put_record(answer_record.clone(), kad::Quorum::One);
-                    }
-                }
-            }
+            }));
+        }
+
+        for h in pub_tasks {
+            let _ = h.await;
         }
 
         clear_if_matching(&active_ref, session_id);
