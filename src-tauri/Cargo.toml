@@ -1,6 +1,6 @@
 [package]
 name = "ghostmeet"
-version = "0.1.0"
+version = "0.2.0"
 description = "GhostMeet - 100% Decentralized, Serverless, RAM-Only P2P Video, MCP & Local AI"
 authors = ["GhostMeet"]
 edition = "2021"
